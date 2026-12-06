@@ -1,0 +1,244 @@
+import Foundation
+import simd
+
+/// Scanning preset optimized for either isolated objects or full rooms/spaces.
+enum ScanMode: String, Codable, CaseIterable, Identifiable {
+    case object
+    case space
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .object: return "Object Scan"
+        case .space: return "Room / Space"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .object: return "5mm detail, 360° orbit guide & auto-isolation"
+        case .space: return "15mm detail, wide room coverage & fast mapping"
+        }
+    }
+
+    var voxelSizeMeters: Float {
+        switch self {
+        case .object: return 0.005
+        case .space: return 0.015
+        }
+    }
+
+    var maxDepthMeters: Float {
+        switch self {
+        case .object: return 2.8
+        case .space: return 4.8
+        }
+    }
+
+    var optimalDistanceRange: ClosedRange<Float> {
+        switch self {
+        case .object: return 0.35...1.60
+        case .space: return 0.50...3.20
+        }
+    }
+}
+
+/// Mirrors ARMeshClassification raw values plus synthetic healedPatch class.
+enum MeshSemanticClass: UInt8, Codable, CaseIterable {
+    case none = 0
+    case wall = 1
+    case floor = 2
+    case ceiling = 3
+    case table = 4
+    case seat = 5
+    case window = 6
+    case door = 7
+    case healedPatch = 250
+
+    var displayName: String {
+        switch self {
+        case .none: return "Object / Unclassified"
+        case .wall: return "Wall"
+        case .floor: return "Floor"
+        case .ceiling: return "Ceiling"
+        case .table: return "Table / Surface"
+        case .seat: return "Seat"
+        case .window: return "Window"
+        case .door: return "Door"
+        case .healedPatch: return "Healed Cut / Patch"
+        }
+    }
+}
+
+struct ScanMetadata: Codable, Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    var createdAt: Date
+    var updatedAt: Date
+    var mode: ScanMode
+    var vertexCount: Int
+    var triangleCount: Int
+    var pointCount: Int
+    var coverageScore: Float
+    var boundingBoxMin: SIMD3<Float>
+    var boundingBoxMax: SIMD3<Float>
+    var targetAnchorPosition: SIMD3<Float>?
+    var isIsolated: Bool
+    var hasHealedCuts: Bool
+    var healPassCount: Int
+    var hasWorldMap: Bool
+
+    var dimensionsMeters: SIMD3<Float> {
+        SIMD3<Float>(
+            max(0, boundingBoxMax.x - boundingBoxMin.x),
+            max(0, boundingBoxMax.y - boundingBoxMin.y),
+            max(0, boundingBoxMax.z - boundingBoxMin.z)
+        )
+    }
+
+    var formattedDimensions: String {
+        let d = dimensionsMeters * 100.0
+        return String(format: "%.0f × %.0f × %.0f cm", d.x, d.y, d.z)
+    }
+}
+
+struct KeyframeRecord: Codable, Identifiable {
+    let id: UUID
+    let imageFilename: String
+    let timestamp: TimeInterval
+    /// Column-major 4x4 camera transform in world coordinates.
+    let transformMatrix: [Float]
+    /// Column-major 3x3 camera intrinsics matrix.
+    let intrinsics: [Float]
+    let imageWidth: Int
+    let imageHeight: Int
+    let sharpnessScore: Float
+    let cameraPosition: [Float]
+
+    var simdTransform: simd_float4x4 {
+        guard transformMatrix.count == 16 else { return matrix_identity_float4x4 }
+        return simd_float4x4(
+            SIMD4<Float>(transformMatrix[0], transformMatrix[1], transformMatrix[2], transformMatrix[3]),
+            SIMD4<Float>(transformMatrix[4], transformMatrix[5], transformMatrix[6], transformMatrix[7]),
+            SIMD4<Float>(transformMatrix[8], transformMatrix[9], transformMatrix[10], transformMatrix[11]),
+            SIMD4<Float>(transformMatrix[12], transformMatrix[13], transformMatrix[14], transformMatrix[15])
+        )
+    }
+
+    var simdIntrinsics: simd_float3x3 {
+        guard intrinsics.count == 9 else { return matrix_identity_float3x3 }
+        return simd_float3x3(
+            SIMD3<Float>(intrinsics[0], intrinsics[1], intrinsics[2]),
+            SIMD3<Float>(intrinsics[3], intrinsics[4], intrinsics[5]),
+            SIMD3<Float>(intrinsics[6], intrinsics[7], intrinsics[8])
+        )
+    }
+
+    var simdPosition: SIMD3<Float> {
+        guard cameraPosition.count == 3 else { return .zero }
+        return SIMD3<Float>(cameraPosition[0], cameraPosition[1], cameraPosition[2])
+    }
+
+    static func flatten(_ m: simd_float4x4) -> [Float] {
+        [
+            m.columns.0.x, m.columns.0.y, m.columns.0.z, m.columns.0.w,
+            m.columns.1.x, m.columns.1.y, m.columns.1.z, m.columns.1.w,
+            m.columns.2.x, m.columns.2.y, m.columns.2.z, m.columns.2.w,
+            m.columns.3.x, m.columns.3.y, m.columns.3.z, m.columns.3.w
+        ]
+    }
+
+    static func flatten(_ m: simd_float3x3) -> [Float] {
+        [
+            m.columns.0.x, m.columns.0.y, m.columns.0.z,
+            m.columns.1.x, m.columns.1.y, m.columns.1.z,
+            m.columns.2.x, m.columns.2.y, m.columns.2.z
+        ]
+    }
+}
+
+struct HealRegion: Codable, Equatable {
+    var center: SIMD3<Float>
+    var radius: Float
+    var createdAt: Date
+
+    init(center: SIMD3<Float>, radius: Float = 0.22, createdAt: Date = Date()) {
+        self.center = center
+        self.radius = radius
+        self.createdAt = createdAt
+    }
+}
+
+enum DistanceCoachingStatus: String, Equatable {
+    case unknown
+    case tooClose
+    case optimal
+    case tooFar
+}
+
+enum SpeedCoachingStatus: String, Equatable {
+    case good
+    case tooFast
+}
+
+enum LiveOverlayMode: String, CaseIterable, Identifiable {
+    case coverageOverlay = "Coverage"
+    case pointCloud = "Points"
+    case minimal = "Clean"
+
+    var id: String { rawValue }
+}
+
+struct ScanCoachingState: Equatable {
+    var trackingMessage: String = "Point your iPhone at what you want to scan"
+    var isTrackingNormal: Bool = false
+    var distanceMeters: Float? = nil
+    var distanceStatus: DistanceCoachingStatus = .unknown
+    var speedStatus: SpeedCoachingStatus = .good
+    /// 12 azimuth sectors (30 degrees each), values 0...1
+    var sectorCoverage: [Float] = Array(repeating: 0, count: 12)
+    /// 3 elevation bands (low, eye-level, high), values 0...1
+    var elevationCoverage: [Float] = Array(repeating: 0, count: 3)
+    var overallCoverage: Float = 0
+    var pointCount: Int = 0
+    var meshTriangleCount: Int = 0
+    var keyframeCount: Int = 0
+    var guidanceHint: String = "Tap Record and move slowly around your subject"
+}
+
+enum ScanViewRenderMode: String, CaseIterable, Identifiable {
+    case textured = "Model"
+    case pointCloud = "Points"
+    case wireframe = "Wireframe"
+    case qualityHeatmap = "Quality"
+
+    var id: String { rawValue }
+}
+
+enum ExportFormat: String, CaseIterable, Identifiable {
+    case usdz = "USDZ (Apple AR)"
+    case obj = "OBJ (Textured)"
+    case stl = "STL (3D Print)"
+    case ply = "PLY (Point Cloud)"
+
+    var id: String { rawValue }
+
+    var fileExtension: String {
+        switch self {
+        case .usdz: return "usdz"
+        case .obj: return "obj"
+        case .stl: return "stl"
+        case .ply: return "ply"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .usdz: return "Best for iPhone AR Quick Look & sharing"
+        case .obj: return "Compatible with Blender, Maya & 3D apps"
+        case .stl: return "Watertight geometry ready for 3D slicing"
+        case .ply: return "Full RGB colored LiDAR point cloud"
+        }
+    }
+}

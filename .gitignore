@@ -1,0 +1,14 @@
+.DS_Store
+*.xcarchive
+*.ipa
+*.p12
+*.p8
+*.cer
+*.pem
+*.key
+*.certSigningRequest
+*.mobileprovision
+APPLE_CERT_BASE64.txt
+LumaScan.xcodeproj/
+build/
+DerivedData/

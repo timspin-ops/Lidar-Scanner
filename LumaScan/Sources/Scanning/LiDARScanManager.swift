@@ -1,0 +1,755 @@
+import ARKit
+import Combine
+import CoreImage
+import Foundation
+import simd
+import UIKit
+
+struct CapturedScanPayload {
+    let mode: ScanMode
+    let rawMesh: ScanMesh
+    let pointCloud: PointCloudData
+    let keyframes: [KeyframeRecord]
+    let keyframeImages: [UUID: Data]
+    let worldMap: ARWorldMap?
+    let targetAnchorPosition: SIMD3<Float>?
+    let coverageScore: Float
+}
+
+@MainActor
+final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
+    @Published private(set) var isSessionRunning = false
+    @Published private(set) var isRecording = false
+    @Published private(set) var coaching = ScanCoachingState()
+    @Published private(set) var isRelocalized = false
+    @Published private(set) var healProgress: Float = 0
+    @Published var overlayMode: LiveOverlayMode = .coverageOverlay
+
+    let session = ARSession()
+    weak var renderer: PointCloudRenderer?
+
+    private(set) var scanMode: ScanMode = .object
+    private var healRegion: HealRegion?
+    private var isHealSession: Bool { healRegion != nil }
+
+    private var voxelGrid = SpatialVoxelGrid(voxelSize: 0.008)
+    private let processingQueue = DispatchQueue(label: "com.lumascan.lidar.processing", qos: .userInitiated)
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let stateLock = NSLock()
+
+    // Protected by stateLock for thread-safe frame ingestion
+    private var isProcessingFrame = false
+    private var recordingFlag = false
+    private var lastFrameTimestamp: TimeInterval = 0
+    private var lastCameraPosition: SIMD3<Float>?
+    private var lastCameraForward: SIMD3<Float>?
+    private var lastKeyframePosition: SIMD3<Float>?
+    private var lastKeyframeForward: SIMD3<Float>?
+    private var targetAnchor: SIMD3<Float>?
+    private var trailPoints: [SIMD3<Float>] = []
+    private var sectorHits = Array(repeating: Float(0), count: 12)
+    private var elevationHits = Array(repeating: Float(0), count: 3)
+    private var healSamplesCollected = 0
+    private var keyframes: [KeyframeRecord] = []
+    private var keyframeJPEGData: [UUID: Data] = [:]
+    private var latestMeshAnchors: [UUID: ARMeshAnchor] = [:]
+    private var latestMeshPreviewVertices: [(SIMD4<Float>, SIMD4<Float>)] = []
+    private var lastOverlayRefreshTime: TimeInterval = 0
+
+    private let impactFeedback = UIImpactFeedbackGenerator(style: .medium)
+    private let notifyFeedback = UINotificationFeedbackGenerator()
+
+    static var isLiDARAvailable: Bool {
+        ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
+            && ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth)
+    }
+
+    override init() {
+        super.init()
+        session.delegate = self
+    }
+
+    func startSession(
+        mode: ScanMode,
+        healRegion: HealRegion? = nil,
+        initialWorldMap: ARWorldMap? = nil
+    ) {
+        self.scanMode = mode
+        self.healRegion = healRegion
+        self.voxelGrid = SpatialVoxelGrid(voxelSize: healRegion != nil ? 0.004 : mode.voxelSizeMeters)
+
+        stateLock.lock()
+        isProcessingFrame = false
+        recordingFlag = false
+        lastFrameTimestamp = 0
+        lastCameraPosition = nil
+        lastCameraForward = nil
+        lastKeyframePosition = nil
+        lastKeyframeForward = nil
+        targetAnchor = healRegion?.center
+        trailPoints.removeAll()
+        sectorHits = Array(repeating: 0, count: 12)
+        elevationHits = Array(repeating: 0, count: 3)
+        healSamplesCollected = 0
+        keyframes.removeAll()
+        keyframeJPEGData.removeAll()
+        latestMeshAnchors.removeAll()
+        latestMeshPreviewVertices.removeAll()
+        lastOverlayRefreshTime = 0
+        stateLock.unlock()
+
+        isRecording = false
+        isRelocalized = (initialWorldMap == nil)
+        healProgress = 0
+        coaching = ScanCoachingState()
+
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal, .vertical]
+        config.environmentTexturing = .automatic
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            config.frameSemantics.insert(.smoothedSceneDepth)
+        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        }
+        if let initialWorldMap {
+            config.initialWorldMap = initialWorldMap
+        }
+
+        session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        isSessionRunning = true
+    }
+
+    func pauseSession() {
+        session.pause()
+        isSessionRunning = false
+        setRecording(false)
+    }
+
+    func setRecording(_ active: Bool) {
+        stateLock.lock()
+        recordingFlag = active
+        stateLock.unlock()
+        isRecording = active
+        if active {
+            impactFeedback.impactOccurred()
+        }
+    }
+
+    func resetCapture() {
+        voxelGrid.reset()
+        stateLock.lock()
+        recordingFlag = false
+        trailPoints.removeAll()
+        sectorHits = Array(repeating: 0, count: 12)
+        elevationHits = Array(repeating: 0, count: 3)
+        healSamplesCollected = 0
+        keyframes.removeAll()
+        keyframeJPEGData.removeAll()
+        latestMeshPreviewVertices.removeAll()
+        if healRegion == nil {
+            targetAnchor = nil
+        }
+        stateLock.unlock()
+        isRecording = false
+        healProgress = 0
+    }
+
+    func finishAndBuildPayload() async -> CapturedScanPayload {
+        setRecording(false)
+        let worldMap: ARWorldMap? = await withCheckedContinuation { continuation in
+            session.getCurrentWorldMap { map, _ in
+                continuation.resume(returning: map)
+            }
+        }
+
+        stateLock.lock()
+        let anchors = Array(latestMeshAnchors.values)
+        let capturedKeyframes = keyframes
+        let capturedImages = keyframeJPEGData
+        let anchorPos = targetAnchor
+        let cov = coaching.overallCoverage
+        stateLock.unlock()
+
+        let grid = voxelGrid
+        let currentMode = scanMode
+
+        return await Task.detached(priority: .userInitiated) {
+            let rawMesh = MeshBuilder.buildWeldedMesh(from: anchors, voxelGrid: grid)
+            let cloud = grid.extractPointCloud(minObservations: 1, applyOutlierFilter: true)
+            return CapturedScanPayload(
+                mode: currentMode,
+                rawMesh: rawMesh,
+                pointCloud: cloud,
+                keyframes: capturedKeyframes,
+                keyframeImages: capturedImages,
+                worldMap: worldMap,
+                targetAnchorPosition: anchorPos,
+                coverageScore: cov
+            )
+        }.value
+    }
+
+    // MARK: - ARSessionDelegate
+
+    nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let camTransform = frame.camera.transform
+        let camPos = SIMD3<Float>(camTransform.columns.3.x, camTransform.columns.3.y, camTransform.columns.3.z)
+        let camForward = -SIMD3<Float>(camTransform.columns.2.x, camTransform.columns.2.y, camTransform.columns.2.z)
+        let trackingState = frame.camera.trackingState
+        let timestamp = frame.timestamp
+
+        stateLock.lock()
+        let alreadyBusy = isProcessingFrame
+        let currentlyRecording = recordingFlag
+        let currentMode = scanMode
+        let activeHeal = healRegion
+        let prevPos = lastCameraPosition
+        let prevTime = lastFrameTimestamp
+        let currentTarget = targetAnchor
+        let prevOverlayTime = lastOverlayRefreshTime
+        if !alreadyBusy {
+            isProcessingFrame = true
+        }
+        stateLock.unlock()
+
+        // Always update renderer camera frame immediately at 60Hz
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.renderer?.update(
+                frame: frame,
+                overlayMode: self.overlayMode,
+                haloCenter: currentTarget,
+                haloRadius: activeHeal?.radius ?? (currentMode == .object ? 0.25 : 0),
+                isHealMode: activeHeal != nil
+            )
+        }
+
+        guard !alreadyBusy else { return }
+
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.lock()
+                self.isProcessingFrame = false
+                self.stateLock.unlock()
+            }
+
+            let dt = prevTime > 0 ? max(0.001, timestamp - prevTime) : 0.033
+            let speed = prevPos.map { simd_distance(camPos, $0) / Float(dt) } ?? 0
+            let speedStatus: SpeedCoachingStatus = speed > 0.42 ? .tooFast : .good
+
+            let centerDepth = self.sampleCenterDepth(frame: frame)
+            let distStatus = self.evaluateDistance(centerDepth, mode: currentMode, heal: activeHeal)
+            let (trackingMsg, trackingNormal, relocalized) = self.describeTracking(trackingState, hasHeal: activeHeal != nil)
+
+            var anchorPoint = currentTarget
+            if currentlyRecording && anchorPoint == nil && currentMode == .object,
+               let d = centerDepth, d > 0.25, d < 2.8 {
+                anchorPoint = camPos + simd_normalize(camForward) * d
+            }
+
+            var updatedPoints: [(SIMD4<Float>, SIMD4<Float>)]? = nil
+            var updatedMeshVerts: [(SIMD4<Float>, SIMD4<Float>)]? = nil
+            var updatedTrail: [SIMD3<Float>]? = nil
+
+            let canCapture = currentlyRecording && trackingNormal && (activeHeal == nil || relocalized)
+
+            if canCapture {
+                let inserted = self.ingestDepthPoints(frame: frame, mode: currentMode, healRegion: activeHeal)
+                self.maybeCaptureKeyframe(frame: frame, camPos: camPos, camForward: camForward, speed: speed, healRegion: activeHeal)
+
+                self.stateLock.lock()
+                if self.trailPoints.last.map({ simd_distance($0, camPos) > 0.08 }) ?? true {
+                    self.trailPoints.append(camPos)
+                    if self.trailPoints.count > 240 {
+                        self.trailPoints.removeFirst()
+                    }
+                }
+                if let anchor = anchorPoint {
+                    let offset = camPos - anchor
+                    let horiz = SIMD2<Float>(offset.x, offset.z)
+                    if simd_length(horiz) > 0.15 {
+                        var angle = atan2(horiz.y, horiz.x)
+                        if angle < 0 { angle += .pi * 2 }
+                        let sector = min(11, max(0, Int((angle / (.pi * 2)) * 12.0)))
+                        self.sectorHits[sector] = min(1.0, self.sectorHits[sector] + 0.18)
+
+                        let pitch = atan2(offset.y, simd_length(horiz))
+                        if pitch < -0.08 {
+                            self.elevationHits[0] = min(1.0, self.elevationHits[0] + 0.14)
+                        } else if pitch > 0.24 {
+                            self.elevationHits[2] = min(1.0, self.elevationHits[2] + 0.14)
+                        } else {
+                            self.elevationHits[1] = min(1.0, self.elevationHits[1] + 0.14)
+                        }
+                    }
+                }
+                if activeHeal != nil {
+                    self.healSamplesCollected += max(1, inserted / 80)
+                }
+                self.stateLock.unlock()
+            }
+
+            let refreshNeeded = (timestamp - prevOverlayTime) > 0.18
+            if refreshNeeded {
+                updatedPoints = self.voxelGrid.snapshotRenderVertices(maxCount: 70_000)
+                updatedMeshVerts = self.buildMeshOverlaySnapshot()
+                self.stateLock.lock()
+                updatedTrail = self.trailPoints
+                self.lastOverlayRefreshTime = timestamp
+                self.stateLock.unlock()
+            }
+
+            self.stateLock.lock()
+            self.lastCameraPosition = camPos
+            self.lastCameraForward = camForward
+            self.lastFrameTimestamp = timestamp
+            self.targetAnchor = anchorPoint
+            let sectors = self.sectorHits
+            let elevations = self.elevationHits
+            let kfCount = self.keyframes.count
+            let triCount = self.latestMeshAnchors.values.reduce(0) { $0 + $1.geometry.faces.count }
+            let healSamples = self.healSamplesCollected
+            self.stateLock.unlock()
+
+            let ptCount = self.voxelGrid.count
+            let sectorAvg = sectors.reduce(0, +) / Float(sectors.count)
+            let elevAvg = elevations.reduce(0, +) / Float(elevations.count)
+            let overallCov: Float = currentMode == .object
+                ? min(1.0, 0.72 * sectorAvg + 0.28 * elevAvg)
+                : min(1.0, Float(ptCount) / 85_000.0)
+
+            let hint = self.buildGuidanceHint(
+                isRecording: currentlyRecording,
+                trackingNormal: trackingNormal,
+                relocalized: relocalized,
+                hasHeal: activeHeal != nil,
+                speedStatus: speedStatus,
+                distanceStatus: distStatus,
+                sectors: sectors,
+                overallCov: overallCov
+            )
+
+            let nextCoaching = ScanCoachingState(
+                trackingMessage: trackingMsg,
+                isTrackingNormal: trackingNormal,
+                distanceMeters: centerDepth,
+                distanceStatus: distStatus,
+                speedStatus: speedStatus,
+                sectorCoverage: sectors,
+                elevationCoverage: elevations,
+                overallCoverage: overallCov,
+                pointCount: ptCount,
+                meshTriangleCount: triCount,
+                keyframeCount: kfCount,
+                guidanceHint: hint
+            )
+
+            let healPct = activeHeal != nil ? min(1.0, Float(healSamples) / 45.0) : 0
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.coaching = nextCoaching
+                if activeHeal != nil {
+                    let wasRelocalized = self.isRelocalized
+                    self.isRelocalized = relocalized
+                    if !wasRelocalized && relocalized {
+                        self.notifyFeedback.notificationOccurred(.success)
+                    }
+                    self.healProgress = healPct
+                }
+                if updatedPoints != nil || updatedMeshVerts != nil || updatedTrail != nil {
+                    self.renderer?.update(
+                        frame: nil,
+                        overlayMode: self.overlayMode,
+                        pointVertices: updatedPoints,
+                        meshVertices: updatedMeshVerts,
+                        cameraTrail: updatedTrail,
+                        haloCenter: anchorPoint,
+                        haloRadius: activeHeal?.radius ?? (currentMode == .object ? 0.25 : 0),
+                        isHealMode: activeHeal != nil
+                    )
+                }
+            }
+        }
+    }
+
+    nonisolated func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
+        guard !meshAnchors.isEmpty else { return }
+        stateLock.lock()
+        for a in meshAnchors { latestMeshAnchors[a.identifier] = a }
+        stateLock.unlock()
+    }
+
+    nonisolated func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
+        guard !meshAnchors.isEmpty else { return }
+        stateLock.lock()
+        for a in meshAnchors { latestMeshAnchors[a.identifier] = a }
+        stateLock.unlock()
+    }
+
+    nonisolated func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        let meshIDs = anchors.compactMap { ($0 as? ARMeshAnchor)?.identifier }
+        guard !meshIDs.isEmpty else { return }
+        stateLock.lock()
+        for id in meshIDs { latestMeshAnchors.removeValue(forKey: id) }
+        stateLock.unlock()
+    }
+
+    // MARK: - Depth & Keyframe Ingestion
+
+    nonisolated private func sampleCenterDepth(frame: ARFrame) -> Float? {
+        guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth else { return nil }
+        let depthMap = depthData.depthMap
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+        let width = CVPixelBufferGetWidth(depthMap)
+        let height = CVPixelBufferGetHeight(depthMap)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
+
+        var samples: [Float] = []
+        let cx = width / 2
+        let cy = height / 2
+        for dy in stride(from: -12, through: 12, by: 6) {
+            for dx in stride(from: -12, through: 12, by: 6) {
+                let x = min(max(0, cx + dx), width - 1)
+                let y = min(max(0, cy + dy), height - 1)
+                let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: Float32.self)
+                let d = row[x]
+                if d.isFinite && d > 0.1 && d < 8.0 {
+                    samples.append(d)
+                }
+            }
+        }
+        guard !samples.isEmpty else { return nil }
+        samples.sort()
+        return samples[samples.count / 2]
+    }
+
+    nonisolated private func ingestDepthPoints(
+        frame: ARFrame,
+        mode: ScanMode,
+        healRegion: HealRegion?
+    ) -> Int {
+        guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth,
+              let confMap = depthData.confidenceMap else {
+            return 0
+        }
+
+        let depthBuffer = depthData.depthMap
+        let imageBuffer = frame.capturedImage
+
+        CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
+        CVPixelBufferLockBaseAddress(confMap, .readOnly)
+        CVPixelBufferLockBaseAddress(imageBuffer, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly)
+            CVPixelBufferUnlockBaseAddress(confMap, .readOnly)
+            CVPixelBufferUnlockBaseAddress(imageBuffer, .readOnly)
+        }
+
+        guard let depthBase = CVPixelBufferGetBaseAddress(depthBuffer),
+              let confBase = CVPixelBufferGetBaseAddress(confMap),
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0),
+              let cbcrBase = CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1) else {
+            return 0
+        }
+
+        let dWidth = CVPixelBufferGetWidth(depthBuffer)
+        let dHeight = CVPixelBufferGetHeight(depthBuffer)
+        let dStride = CVPixelBufferGetBytesPerRow(depthBuffer)
+        let cStride = CVPixelBufferGetBytesPerRow(confMap)
+
+        let imgW = CVPixelBufferGetWidth(imageBuffer)
+        let imgH = CVPixelBufferGetHeight(imageBuffer)
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0)
+        let cbcrStride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1)
+
+        let intr = frame.camera.intrinsics
+        let scaleX = Float(dWidth) / Float(imgW)
+        let scaleY = Float(dHeight) / Float(imgH)
+        let fx = intr.columns.0.x * scaleX
+        let fy = intr.columns.1.y * scaleY
+        let cx = intr.columns.2.x * scaleX
+        let cy = intr.columns.2.y * scaleY
+
+        let camToWorld = frame.camera.transform
+        let maxRange = mode.maxDepthMeters
+        let step = healRegion != nil ? 2 : (mode == .object ? 3 : 4)
+        let healRadiusSq = healRegion.map { ($0.radius * 1.15) * ($0.radius * 1.15) }
+
+        var added = 0
+        for dy in stride(from: 4, to: dHeight - 4, by: step) {
+            let depthRow = depthBase.advanced(by: dy * dStride).assumingMemoryBound(to: Float32.self)
+            let confRow = confBase.advanced(by: dy * cStride).assumingMemoryBound(to: UInt8.self)
+
+            for dx in stride(from: 4, to: dWidth - 4, by: step) {
+                let confLevel = confRow[dx]
+                guard confLevel >= 1 else { continue }
+                let z = depthRow[dx]
+                guard z.isFinite, z > 0.18, z < maxRange else { continue }
+
+                // Unproject depth pixel into ARKit camera space (-Z forward, +Y up, +X right)
+                let xCam = (Float(dx) - cx) * z / fx
+                let yCam = -((Float(dy) - cy) * z / fy)
+                let camPt = SIMD4<Float>(xCam, yCam, -z, 1.0)
+                let worldPt4 = camToWorld * camPt
+                let worldPos = SIMD3<Float>(worldPt4.x, worldPt4.y, worldPt4.z)
+
+                if let region = healRegion, let rSq = healRadiusSq {
+                    if simd_length_squared(worldPos - region.center) > rSq {
+                        continue
+                    }
+                }
+
+                // Sample RGB color from YCbCr camera planes
+                let ix = min(imgW - 1, max(0, Int(Float(dx) / scaleX)))
+                let iy = min(imgH - 1, max(0, Int(Float(dy) / scaleY)))
+                let yVal = Float(yBase.advanced(by: iy * yStride + ix).assumingMemoryBound(to: UInt8.self).pointee) / 255.0
+                let cbcrPtr = cbcrBase.advanced(by: (iy / 2) * cbcrStride + (ix / 2) * 2).assumingMemoryBound(to: UInt8.self)
+                let cb = Float(cbcrPtr[0]) / 255.0 - 0.5
+                let cr = Float(cbcrPtr[1]) / 255.0 - 0.5
+
+                let r = min(1, max(0, yVal + 1.402 * cr))
+                let g = min(1, max(0, yVal - 0.344136 * cb - 0.714136 * cr))
+                let b = min(1, max(0, yVal + 1.772 * cb))
+
+                let confWeight: Float = confLevel == 2 ? 1.0 : 0.48
+                let distFalloff = max(0.25, 1.0 - (z / (maxRange * 1.2)))
+                voxelGrid.insert(
+                    position: worldPos,
+                    color: SIMD3<Float>(r, g, b),
+                    confidence: confWeight * distFalloff,
+                    weightMultiplier: healRegion != nil ? 1.8 : 1.0
+                )
+                added += 1
+            }
+        }
+        return added
+    }
+
+    nonisolated private func maybeCaptureKeyframe(
+        frame: ARFrame,
+        camPos: SIMD3<Float>,
+        camForward: SIMD3<Float>,
+        speed: Float,
+        healRegion: HealRegion?
+    ) {
+        // Avoid motion-blurred keyframes
+        guard speed < 0.35 else { return }
+
+        stateLock.lock()
+        let count = keyframes.count
+        let lastPos = lastKeyframePosition
+        let lastFwd = lastKeyframeForward
+        stateLock.unlock()
+
+        let maxKFs = healRegion != nil ? 24 : 48
+        guard count < maxKFs else { return }
+
+        let movedEnough = lastPos.map { simd_distance($0, camPos) >= (healRegion != nil ? 0.08 : 0.16) } ?? true
+        let rotatedEnough = lastFwd.map { simd_dot(simd_normalize($0), simd_normalize(camForward)) < 0.94 } ?? true
+        guard movedEnough || rotatedEnough else { return }
+
+        let sharpness = computeSharpness(pixelBuffer: frame.capturedImage)
+        guard sharpness > 12.0 || count < 4 else { return }
+
+        let ciImage = CIImage(cvPixelBuffer: frame.capturedImage)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+              let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.85) else {
+            return
+        }
+
+        let id = UUID()
+        let record = KeyframeRecord(
+            id: id,
+            imageFilename: "\(id.uuidString).jpg",
+            timestamp: frame.timestamp,
+            transformMatrix: KeyframeRecord.flatten(frame.camera.transform),
+            intrinsics: KeyframeRecord.flatten(frame.camera.intrinsics),
+            imageWidth: CVPixelBufferGetWidth(frame.capturedImage),
+            imageHeight: CVPixelBufferGetHeight(frame.capturedImage),
+            sharpnessScore: sharpness,
+            cameraPosition: [camPos.x, camPos.y, camPos.z]
+        )
+
+        stateLock.lock()
+        keyframes.append(record)
+        keyframeJPEGData[id] = jpeg
+        lastKeyframePosition = camPos
+        lastKeyframeForward = camForward
+        stateLock.unlock()
+    }
+
+    nonisolated private func computeSharpness(pixelBuffer: CVPixelBuffer) -> Float {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return 0 }
+        let w = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let h = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let strideBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard w > 32, h > 32 else { return 0 }
+
+        var sumSq: Float = 0
+        var count = 0
+        for y in stride(from: h / 4, to: (3 * h) / 4, by: 12) {
+            let row = yBase.advanced(by: y * strideBytes).assumingMemoryBound(to: UInt8.self)
+            let rowUp = yBase.advanced(by: (y - 1) * strideBytes).assumingMemoryBound(to: UInt8.self)
+            let rowDn = yBase.advanced(by: (y + 1) * strideBytes).assumingMemoryBound(to: UInt8.self)
+            for x in stride(from: w / 4, to: (3 * w) / 4, by: 12) {
+                let lap = Float(rowUp[x]) + Float(rowDn[x]) + Float(row[x - 1]) + Float(row[x + 1]) - 4.0 * Float(row[x])
+                sumSq += lap * lap
+                count += 1
+            }
+        }
+        return count > 0 ? sqrt(sumSq / Float(count)) : 0
+    }
+
+    nonisolated private func buildMeshOverlaySnapshot() -> [(SIMD4<Float>, SIMD4<Float>)] {
+        stateLock.lock()
+        let anchors = Array(latestMeshAnchors.values)
+        stateLock.unlock()
+        guard !anchors.isEmpty else { return [] }
+
+        var out: [(SIMD4<Float>, SIMD4<Float>)] = []
+        let maxTrisTotal = 9000
+        let strideFactor = max(1, anchors.reduce(0) { $0 + $1.geometry.faces.count } / maxTrisTotal)
+
+        for anchor in anchors {
+            let geom = anchor.geometry
+            let vSrc = geom.vertices
+            let nSrc = geom.normals
+            let fElem = geom.faces
+            let tMat = anchor.transform
+
+            let vPtr = vSrc.buffer.contents().advanced(by: vSrc.offset)
+            let nPtr = nSrc.buffer.contents().advanced(by: nSrc.offset)
+            let fPtr = fElem.buffer.contents()
+
+            for f in stride(from: 0, to: fElem.count, by: strideFactor) {
+                let idxBase = f * 3 * fElem.bytesPerIndex
+                let i0 = readIndex(fPtr, offset: idxBase, bytesPerIndex: fElem.bytesPerIndex)
+                let i1 = readIndex(fPtr, offset: idxBase + fElem.bytesPerIndex, bytesPerIndex: fElem.bytesPerIndex)
+                let i2 = readIndex(fPtr, offset: idxBase + fElem.bytesPerIndex * 2, bytesPerIndex: fElem.bytesPerIndex)
+
+                for vi in [i0, i1, i2] {
+                    guard vi < vSrc.count else { continue }
+                    var localV = SIMD3<Float>.zero
+                    memcpy(&localV, vPtr.advanced(by: vi * vSrc.stride), MemoryLayout<SIMD3<Float>>.size)
+                    let wp = tMat * SIMD4<Float>(localV.x, localV.y, localV.z, 1.0)
+                    let worldPos = SIMD3<Float>(wp.x, wp.y, wp.z)
+
+                    var localN = SIMD3<Float>(0, 1, 0)
+                    if vi < nSrc.count {
+                        memcpy(&localN, nPtr.advanced(by: vi * nSrc.stride), MemoryLayout<SIMD3<Float>>.size)
+                    }
+                    let worldN = simd_normalize(SIMD3<Float>(
+                        (tMat * SIMD4<Float>(localN.x, localN.y, localN.z, 0)).x,
+                        (tMat * SIMD4<Float>(localN.x, localN.y, localN.z, 0)).y,
+                        (tMat * SIMD4<Float>(localN.x, localN.y, localN.z, 0)).z
+                    ))
+                    let conf = voxelGrid.localConfidence(near: worldPos)
+                    out.append((
+                        SIMD4<Float>(worldPos.x, worldPos.y, worldPos.z, conf),
+                        SIMD4<Float>(worldN.x, worldN.y, worldN.z, 0)
+                    ))
+                }
+            }
+        }
+        return out
+    }
+
+    nonisolated private func readIndex(_ ptr: UnsafeMutableRawPointer, offset: Int, bytesPerIndex: Int) -> Int {
+        if bytesPerIndex == 2 {
+            var val: UInt16 = 0
+            memcpy(&val, ptr.advanced(by: offset), 2)
+            return Int(val)
+        } else {
+            var val: UInt32 = 0
+            memcpy(&val, ptr.advanced(by: offset), 4)
+            return Int(val)
+        }
+    }
+
+    nonisolated private func evaluateDistance(_ depth: Float?, mode: ScanMode, heal: HealRegion?) -> DistanceCoachingStatus {
+        guard let depth else { return .unknown }
+        let range = heal != nil ? Float(0.28)...Float(0.95) : mode.optimalDistanceRange
+        if depth < range.lowerBound { return .tooClose }
+        if depth > range.upperBound { return .tooFar }
+        return .optimal
+    }
+
+    nonisolated private func describeTracking(_ state: ARCamera.TrackingState, hasHeal: Bool) -> (String, Bool, Bool) {
+        switch state {
+        case .normal:
+            return (hasHeal ? "Locked onto scan space" : "Tracking locked", true, true)
+        case .limited(let reason):
+            switch reason {
+            case .relocalizing:
+                return ("Point camera at familiar parts of your scan…", false, false)
+            case .excessiveMotion:
+                return ("Slow down — camera moving too fast", false, false)
+            case .insufficientFeatures:
+                return ("Point toward textured surfaces with good light", false, false)
+            case .initializing:
+                return ("Initializing LiDAR tracking…", false, false)
+            @unknown default:
+                return ("Stabilizing tracking…", false, false)
+            }
+        case .notAvailable:
+            return ("Waiting for ARKit camera…", false, false)
+        }
+    }
+
+    nonisolated private func buildGuidanceHint(
+        isRecording: Bool,
+        trackingNormal: Bool,
+        relocalized: Bool,
+        hasHeal: Bool,
+        speedStatus: SpeedCoachingStatus,
+        distanceStatus: DistanceCoachingStatus,
+        sectors: [Float],
+        overallCov: Float
+    ) -> String {
+        if hasHeal && !relocalized {
+            return "Aim at your object from a familiar angle to align the Heal sphere"
+        }
+        if !trackingNormal {
+            return "Move gently until tracking locks in"
+        }
+        if !isRecording {
+            return hasHeal
+                ? "Green sphere aligned! Tap Record and sweep slowly over the patch"
+                : "Frame your subject in the ring and tap Record"
+        }
+        if speedStatus == .tooFast {
+            return "Slow down a little for sharper textures"
+        }
+        switch distanceStatus {
+        case .tooClose: return "Step back slightly (0.4 – 1.5 m is ideal)"
+        case .tooFar: return "Move a bit closer for crisp LiDAR detail"
+        case .optimal, .unknown: break
+        }
+        if hasHeal {
+            return "Sweep around the glowing green sphere from multiple angles"
+        }
+        if overallCov < 0.85 {
+            if let minIdx = sectors.enumerated().min(by: { $0.element < $1.element })?.offset,
+               sectors[minIdx] < 0.45 {
+                let deg = minIdx * 30
+                return "Keep orbiting smoothly — fill in the \(deg)° side"
+            }
+            return "Tilt slightly higher & lower to capture top and base edges"
+        }
+        return "Great coverage! Tap Finish whenever you're ready"
+    }
+}

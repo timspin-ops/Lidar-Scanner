@@ -4,20 +4,17 @@
 <dict>
 	<key>method</key>
 	<string>app-store-connect</string>
+	<key>destination</key>
+	<string>upload</string>
 	<key>signingStyle</key>
-	<string>manual</string>
+	<string>automatic</string>
 	<key>teamID</key>
 	<string>REPLACE_TEAM_ID</string>
-	<key>provisioningProfiles</key>
-	<dict>
-		<key>com.timspinops.lumascan</key>
-		<string>REPLACE_PROFILE_UUID</string>
-	</dict>
+	<key>manageAppVersionAndBuildNumber</key>
+	<false/>
 	<key>uploadSymbols</key>
 	<true/>
 	<key>stripSwiftSymbols</key>
 	<true/>
-	<key>destination</key>
-	<string>export</string>
 </dict>
 </plist>

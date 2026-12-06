@@ -172,7 +172,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
             cameraTransform.columns.3.y,
             cameraTransform.columns.3.z
         )
-        let stepSize = max(0.002, voxelSize * 0.65)
+        let stepSize = max(0.002, voxelSize * 0.85)
         let healRadSq = healRegion.map { ($0.radius * 1.15) * ($0.radius * 1.15) }
 
         lock.lock()
@@ -271,7 +271,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
             cameraTransform.columns.3.y,
             cameraTransform.columns.3.z
         )
-        let stepSize = max(0.002, voxelSize * 0.65)
+        let stepSize = max(0.002, voxelSize * 0.85)
 
         lock.lock()
         defer { lock.unlock() }
@@ -520,7 +520,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
         var edgeCache: [EdgeKey: UInt32] = [:]
 
         @inline(__always)
-        func sampleVoxel(_ vx: Int32, _ vy: Int32, _ vz: Int32) -> (tsdf: Float, weight: Float, color: SIMD3<Float>, views: UInt8)? {
+        func directSample(_ vx: Int32, _ vy: Int32, _ vz: Int32) -> (tsdf: Float, weight: Float, color: SIMD3<Float>, views: UInt8)? {
             let bx = floorDiv(vx, n)
             let by = floorDiv(vy, n)
             let bz = floorDiv(vz, n)
@@ -532,6 +532,32 @@ final class SparseTSDFVolume: @unchecked Sendable {
             let w = blk.weight[idx]
             guard w > 0.001 else { return nil }
             return (blk.tsdf[idx], w, SIMD3<Float>(blk.r[idx], blk.g[idx], blk.b[idx]), blk.viewMask[idx])
+        }
+
+        @inline(__always)
+        func sampleVoxel(_ vx: Int32, _ vy: Int32, _ vz: Int32) -> (tsdf: Float, weight: Float, color: SIMD3<Float>, views: UInt8)? {
+            if let direct = directSample(vx, vy, vz) {
+                return direct
+            }
+            // Bridge single-voxel grazing-angle gaps using observed 6-connected neighbors
+            var sumT: Float = 0
+            var sumCol = SIMD3<Float>.zero
+            var views: UInt8 = 0
+            var hits = 0
+            let offsets: [(Int32, Int32, Int32)] = [
+                (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)
+            ]
+            for (dx, dy, dz) in offsets {
+                if let nb = directSample(vx + dx, vy + dy, vz + dz), nb.weight > 0.30 {
+                    sumT += nb.tsdf
+                    sumCol += nb.color
+                    views |= nb.views
+                    hits += 1
+                }
+            }
+            guard hits >= 3 else { return nil }
+            let inv = 1.0 / Float(hits)
+            return (sumT * inv, 0.65, sumCol * inv, views)
         }
 
         func makeEdgeKey(x0: Int32, y0: Int32, z0: Int32, x1: Int32, y1: Int32, z1: Int32) -> EdgeKey {
@@ -553,11 +579,6 @@ final class SparseTSDFVolume: @unchecked Sendable {
             for lz in 0..<n {
                 for ly in 0..<n {
                     for lx in 0..<n {
-                        let centerIdx = lx + 8 * (ly + 8 * lz)
-                        if blk.weight[centerIdx] < minCellWeight && blk.activeVoxels < 2 {
-                            continue
-                        }
-
                         let gx = baseX + Int32(lx)
                         let gy = baseY + Int32(ly)
                         let gz = baseZ + Int32(lz)
@@ -689,15 +710,12 @@ final class SparseTSDFVolume: @unchecked Sendable {
         let blockSpan = Self.blockSize
         var hitAny = false
 
-        var t = tStart
-        while t <= tEnd {
-            let samplePos = camPos + dir * t
-            let sdf = dist - t // positive in front of surface, negative behind surface
+        @inline(__always)
+        func stampLattice(vx: Int32, vy: Int32, vz: Int32, weight: Float) {
+            let latticePos = SIMD3<Float>(Float(vx), Float(vy), Float(vz)) * voxelSize
+            let sdf = dist - simd_dot(latticePos - camPos, dir)
+            guard abs(sdf) <= truncationDistance else { return }
             let tsdf = simd_clamp(sdf / truncationDistance, -1.0, 1.0)
-
-            let vx = Int32(floor(samplePos.x / voxelSize))
-            let vy = Int32(floor(samplePos.y / voxelSize))
-            let vz = Int32(floor(samplePos.z / voxelSize))
 
             let bx = floorDiv(vx, blockSpan)
             let by = floorDiv(vy, blockSpan)
@@ -718,8 +736,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
                 lastKey = bKey
                 lastBlock = created
             } else {
-                t += stepSize
-                continue
+                return
             }
 
             let lx = positiveMod(vx, blockSpan)
@@ -728,7 +745,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
             let idx = lx + 8 * (ly + 8 * lz)
 
             let prevW = block.weight[idx]
-            let newW = min(64.0, prevW + rayWeight)
+            let newW = min(64.0, prevW + weight)
             if prevW <= 0.0001 {
                 block.tsdf[idx] = tsdf
                 block.r[idx] = color.x
@@ -736,19 +753,43 @@ final class SparseTSDFVolume: @unchecked Sendable {
                 block.b[idx] = color.z
                 block.activeVoxels += 1
             } else {
-                let invSum = 1.0 / (prevW + rayWeight)
-                block.tsdf[idx] = (block.tsdf[idx] * prevW + tsdf * rayWeight) * invSum
-                // Only update RGB near actual surface band to avoid smearing empty-air samples
+                let invSum = 1.0 / (prevW + weight)
+                block.tsdf[idx] = (block.tsdf[idx] * prevW + tsdf * weight) * invSum
                 if abs(sdf) <= voxelSize * 1.6 {
-                    block.r[idx] = (block.r[idx] * prevW + color.x * rayWeight) * invSum
-                    block.g[idx] = (block.g[idx] * prevW + color.y * rayWeight) * invSum
-                    block.b[idx] = (block.b[idx] * prevW + color.z * rayWeight) * invSum
+                    block.r[idx] = (block.r[idx] * prevW + color.x * weight) * invSum
+                    block.g[idx] = (block.g[idx] * prevW + color.y * weight) * invSum
+                    block.b[idx] = (block.b[idx] * prevW + color.z * weight) * invSum
                 }
             }
             block.weight[idx] = newW
             block.viewMask[idx] |= viewBit
             if newW > block.maxWeight { block.maxWeight = newW }
             hitAny = true
+        }
+
+        var prevVX: Int32 = Int32.min
+        var prevVY: Int32 = Int32.min
+        var prevVZ: Int32 = Int32.min
+
+        var t = tStart
+        while t <= tEnd {
+            let samplePos = camPos + dir * t
+            let vx = Int32((samplePos.x / voxelSize).rounded())
+            let vy = Int32((samplePos.y / voxelSize).rounded())
+            let vz = Int32((samplePos.z / voxelSize).rounded())
+
+            if vx != prevVX || vy != prevVY || vz != prevVZ {
+                prevVX = vx; prevVY = vy; prevVZ = vz
+                stampLattice(vx: vx, vy: vy, vz: vz, weight: rayWeight)
+
+                let neighborW = rayWeight * 0.40
+                stampLattice(vx: vx + 1, vy: vy, vz: vz, weight: neighborW)
+                stampLattice(vx: vx - 1, vy: vy, vz: vz, weight: neighborW)
+                stampLattice(vx: vx, vy: vy + 1, vz: vz, weight: neighborW)
+                stampLattice(vx: vx, vy: vy - 1, vz: vz, weight: neighborW)
+                stampLattice(vx: vx, vy: vy, vz: vz + 1, weight: neighborW)
+                stampLattice(vx: vx, vy: vy, vz: vz - 1, weight: neighborW)
+            }
             t += stepSize
         }
         return hitAny

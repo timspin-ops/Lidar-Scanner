@@ -1,7 +1,17 @@
 import AVFoundation
 import Combine
+import CoreMedia
 import CoreVideo
 import Foundation
+
+private final class NightCaptureState: @unchecked Sendable {
+    let lock = NSLock()
+    let captureSession = AVCaptureSession()
+    let depthOutput = AVCaptureDepthDataOutput()
+    let sessionQueue = DispatchQueue(label: "com.lumascan.nightvision.lidar", qos: .userInteractive)
+    var isConfigured = false
+    weak var sharedRenderer: PointCloudRenderer?
+}
 
 /// Pure-LiDAR live depth streamer using AVCaptureDevice.builtInLiDARDepthCamera.
 /// Emits filtered metric Float32 depth frames directly to Metal in pitch-black darkness
@@ -15,26 +25,22 @@ final class NightVisionLiDARManager: NSObject, ObservableObject, AVCaptureDepthD
 
     weak var renderer: PointCloudRenderer?
 
-    nonisolated private let captureSession = AVCaptureSession()
-    nonisolated private let depthOutput = AVCaptureDepthDataOutput()
-    nonisolated private let sessionQueue = DispatchQueue(label: "com.lumascan.nightvision.lidar", qos: .userInteractive)
-    nonisolated private let stateLock = NSLock()
-    nonisolated private var isConfigured = false
-    nonisolated private weak var sharedRenderer: PointCloudRenderer?
+    nonisolated private let state = NightCaptureState()
 
     func attachRenderer(_ renderer: PointCloudRenderer?) {
         self.renderer = renderer
-        stateLock.lock()
-        sharedRenderer = renderer
-        stateLock.unlock()
+        state.lock.lock()
+        state.sharedRenderer = renderer
+        state.lock.unlock()
     }
 
     func start() {
-        sessionQueue.async { [weak self] in
+        let captureState = state
+        captureState.sessionQueue.async { [weak self] in
             guard let self else { return }
             self.configureIfNeeded()
-            if !self.captureSession.isRunning {
-                self.captureSession.startRunning()
+            if !captureState.captureSession.isRunning {
+                captureState.captureSession.startRunning()
             }
             Task { @MainActor [weak self] in
                 self?.isRunning = true
@@ -43,10 +49,10 @@ final class NightVisionLiDARManager: NSObject, ObservableObject, AVCaptureDepthD
     }
 
     func stop() {
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            if self.captureSession.isRunning {
-                self.captureSession.stopRunning()
+        let captureState = state
+        captureState.sessionQueue.async { [weak self] in
+            if captureState.captureSession.isRunning {
+                captureState.captureSession.stopRunning()
             }
             Task { @MainActor [weak self] in
                 self?.isRunning = false
@@ -55,9 +61,9 @@ final class NightVisionLiDARManager: NSObject, ObservableObject, AVCaptureDepthD
     }
 
     nonisolated private func configureIfNeeded() {
-        stateLock.lock()
-        let alreadyConfigured = isConfigured
-        stateLock.unlock()
+        state.lock.lock()
+        let alreadyConfigured = state.isConfigured
+        state.lock.unlock()
         if alreadyConfigured { return }
 
         guard let device = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back),
@@ -68,25 +74,25 @@ final class NightVisionLiDARManager: NSObject, ObservableObject, AVCaptureDepthD
             return
         }
 
-        captureSession.beginConfiguration()
-        captureSession.sessionPreset = .vga640x480
+        state.captureSession.beginConfiguration()
+        state.captureSession.sessionPreset = .vga640x480
 
-        if captureSession.canAddInput(input) {
-            captureSession.addInput(input)
+        if state.captureSession.canAddInput(input) {
+            state.captureSession.addInput(input)
         }
 
-        if captureSession.canAddOutput(depthOutput) {
-            captureSession.addOutput(depthOutput)
-            depthOutput.isFilteringEnabled = true
-            depthOutput.alwaysDiscardsLateDepthData = true
-            depthOutput.setDelegate(self, callbackQueue: sessionQueue)
+        if state.captureSession.canAddOutput(state.depthOutput) {
+            state.captureSession.addOutput(state.depthOutput)
+            state.depthOutput.isFilteringEnabled = true
+            state.depthOutput.alwaysDiscardsLateDepthData = true
+            state.depthOutput.setDelegate(self, callbackQueue: state.sessionQueue)
         }
 
-        captureSession.commitConfiguration()
+        state.captureSession.commitConfiguration()
 
-        stateLock.lock()
-        isConfigured = true
-        stateLock.unlock()
+        state.lock.lock()
+        state.isConfigured = true
+        state.lock.unlock()
     }
 
     nonisolated func depthDataOutput(
@@ -98,9 +104,9 @@ final class NightVisionLiDARManager: NSObject, ObservableObject, AVCaptureDepthD
         let converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         let depthBuffer = converted.depthDataMap
 
-        stateLock.lock()
-        let r = sharedRenderer
-        stateLock.unlock()
+        state.lock.lock()
+        let r = state.sharedRenderer
+        state.lock.unlock()
         r?.updateNightDepthFrame(depthBuffer)
 
         CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)

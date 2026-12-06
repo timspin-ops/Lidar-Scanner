@@ -1,6 +1,7 @@
 import MetalKit
 import SwiftUI
 import UIKit
+import simd
 
 struct ScannerView: View {
     let initialMode: ScanMode
@@ -479,8 +480,9 @@ struct ARMetalViewRepresentable: UIViewRepresentable {
             context.coordinator.renderer = renderer
             manager.renderer = renderer
             nightVision.attachRenderer(renderer)
+            let callback = onRendererReady
             DispatchQueue.main.async {
-                onRendererReady?(renderer)
+                callback?(renderer)
             }
         }
         return mtkView

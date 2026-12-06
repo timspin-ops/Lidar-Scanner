@@ -125,13 +125,14 @@ fragment float4 scannerCompositeFragment(CameraVertexOut in [[stage_in]],
                                          texture2d<float, access::sample> coverageTex [[texture(2)]],
                                          texture2d<float, access::sample> depthTex [[texture(3)]]) {
     constexpr sampler s(address::clamp_to_edge, filter::linear);
+    constexpr sampler nearestS(address::clamp_to_edge, filter::nearest);
 
     float overlayMode = u.modeFlags.x;
     float cameraOff = u.modeFlags.y;
     float nightPalette = u.modeFlags.z;
     float elapsed = u.modeFlags.w;
 
-    float d = depthTex.sample(s, in.texCoord).r;
+    float d = depthTex.sample(nearestS, in.texCoord).r;
 
     // Camera-Off Dark Mode / Night Vision Path (zero RGB feed drawn)
     if (cameraOff > 0.5) {
@@ -145,10 +146,10 @@ fragment float4 scannerCompositeFragment(CameraVertexOut in [[stage_in]],
         // Compute screen-space Sobel depth gradient for crisp 3D structural edges & relief
         float2 texel = float2(1.0 / max(64.0, float(depthTex.get_width())),
                               1.0 / max(64.0, float(depthTex.get_height())));
-        float dL = depthTex.sample(s, in.texCoord - float2(texel.x, 0.0)).r;
-        float dR = depthTex.sample(s, in.texCoord + float2(texel.x, 0.0)).r;
-        float dU = depthTex.sample(s, in.texCoord - float2(0.0, texel.y)).r;
-        float dD = depthTex.sample(s, in.texCoord + float2(0.0, texel.y)).r;
+        float dL = depthTex.sample(nearestS, in.texCoord - float2(texel.x, 0.0)).r;
+        float dR = depthTex.sample(nearestS, in.texCoord + float2(texel.x, 0.0)).r;
+        float dU = depthTex.sample(nearestS, in.texCoord - float2(0.0, texel.y)).r;
+        float dD = depthTex.sample(nearestS, in.texCoord + float2(0.0, texel.y)).r;
 
         float gradX = (dR - dL) / max(0.25, d);
         float gradY = (dD - dU) / max(0.25, d);

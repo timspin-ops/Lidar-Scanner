@@ -16,6 +16,34 @@ struct CapturedScanPayload {
     let coverageScore: Float
 }
 
+private final class CaptureState: @unchecked Sendable {
+    let lock = NSLock()
+    let processingQueue = DispatchQueue(label: "com.lumascan.lidar.processing", qos: .userInitiated)
+    let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    weak var renderer: PointCloudRenderer?
+    var voxelGrid = SpatialVoxelGrid(voxelSize: 0.008)
+    var scanMode: ScanMode = .object
+    var healRegion: HealRegion?
+
+    var isProcessingFrame = false
+    var recordingFlag = false
+    var lastFrameTimestamp: TimeInterval = 0
+    var lastCameraPosition: SIMD3<Float>?
+    var lastCameraForward: SIMD3<Float>?
+    var lastKeyframePosition: SIMD3<Float>?
+    var lastKeyframeForward: SIMD3<Float>?
+    var targetAnchor: SIMD3<Float>?
+    var trailPoints: [SIMD3<Float>] = []
+    var sectorHits = Array(repeating: Float(0), count: 12)
+    var elevationHits = Array(repeating: Float(0), count: 3)
+    var healSamplesCollected = 0
+    var keyframes: [KeyframeRecord] = []
+    var keyframeJPEGData: [UUID: Data] = [:]
+    var latestMeshAnchors: [UUID: ARMeshAnchor] = [:]
+    var lastOverlayRefreshTime: TimeInterval = 0
+}
+
 @MainActor
 final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var isSessionRunning = false
@@ -23,38 +51,23 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var coaching = ScanCoachingState()
     @Published private(set) var isRelocalized = false
     @Published private(set) var healProgress: Float = 0
-    @Published var overlayMode: LiveOverlayMode = .coverageOverlay
+    @Published var overlayMode: LiveOverlayMode = .coverageOverlay {
+        didSet {
+            currentOverlayModeBox.set(overlayMode)
+        }
+    }
 
     let session = ARSession()
-    weak var renderer: PointCloudRenderer?
+
+    var renderer: PointCloudRenderer? {
+        get { capture.renderer }
+        set { capture.renderer = newValue }
+    }
 
     private(set) var scanMode: ScanMode = .object
-    private var healRegion: HealRegion?
-    private var isHealSession: Bool { healRegion != nil }
 
-    private var voxelGrid = SpatialVoxelGrid(voxelSize: 0.008)
-    private let processingQueue = DispatchQueue(label: "com.lumascan.lidar.processing", qos: .userInitiated)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    private let stateLock = NSLock()
-
-    // Protected by stateLock for thread-safe frame ingestion
-    private var isProcessingFrame = false
-    private var recordingFlag = false
-    private var lastFrameTimestamp: TimeInterval = 0
-    private var lastCameraPosition: SIMD3<Float>?
-    private var lastCameraForward: SIMD3<Float>?
-    private var lastKeyframePosition: SIMD3<Float>?
-    private var lastKeyframeForward: SIMD3<Float>?
-    private var targetAnchor: SIMD3<Float>?
-    private var trailPoints: [SIMD3<Float>] = []
-    private var sectorHits = Array(repeating: Float(0), count: 12)
-    private var elevationHits = Array(repeating: Float(0), count: 3)
-    private var healSamplesCollected = 0
-    private var keyframes: [KeyframeRecord] = []
-    private var keyframeJPEGData: [UUID: Data] = [:]
-    private var latestMeshAnchors: [UUID: ARMeshAnchor] = [:]
-    private var latestMeshPreviewVertices: [(SIMD4<Float>, SIMD4<Float>)] = []
-    private var lastOverlayRefreshTime: TimeInterval = 0
+    nonisolated private let capture = CaptureState()
+    nonisolated private let currentOverlayModeBox = OverlayModeBox()
 
     private let impactFeedback = UIImpactFeedbackGenerator(style: .medium)
     private let notifyFeedback = UINotificationFeedbackGenerator()
@@ -75,28 +88,28 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         initialWorldMap: ARWorldMap? = nil
     ) {
         self.scanMode = mode
-        self.healRegion = healRegion
-        self.voxelGrid = SpatialVoxelGrid(voxelSize: healRegion != nil ? 0.004 : mode.voxelSizeMeters)
 
-        stateLock.lock()
-        isProcessingFrame = false
-        recordingFlag = false
-        lastFrameTimestamp = 0
-        lastCameraPosition = nil
-        lastCameraForward = nil
-        lastKeyframePosition = nil
-        lastKeyframeForward = nil
-        targetAnchor = healRegion?.center
-        trailPoints.removeAll()
-        sectorHits = Array(repeating: 0, count: 12)
-        elevationHits = Array(repeating: 0, count: 3)
-        healSamplesCollected = 0
-        keyframes.removeAll()
-        keyframeJPEGData.removeAll()
-        latestMeshAnchors.removeAll()
-        latestMeshPreviewVertices.removeAll()
-        lastOverlayRefreshTime = 0
-        stateLock.unlock()
+        capture.lock.lock()
+        capture.scanMode = mode
+        capture.healRegion = healRegion
+        capture.voxelGrid = SpatialVoxelGrid(voxelSize: healRegion != nil ? 0.004 : mode.voxelSizeMeters)
+        capture.isProcessingFrame = false
+        capture.recordingFlag = false
+        capture.lastFrameTimestamp = 0
+        capture.lastCameraPosition = nil
+        capture.lastCameraForward = nil
+        capture.lastKeyframePosition = nil
+        capture.lastKeyframeForward = nil
+        capture.targetAnchor = healRegion?.center
+        capture.trailPoints.removeAll()
+        capture.sectorHits = Array(repeating: 0, count: 12)
+        capture.elevationHits = Array(repeating: 0, count: 3)
+        capture.healSamplesCollected = 0
+        capture.keyframes.removeAll()
+        capture.keyframeJPEGData.removeAll()
+        capture.latestMeshAnchors.removeAll()
+        capture.lastOverlayRefreshTime = 0
+        capture.lock.unlock()
 
         isRecording = false
         isRelocalized = (initialWorldMap == nil)
@@ -131,9 +144,9 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func setRecording(_ active: Bool) {
-        stateLock.lock()
-        recordingFlag = active
-        stateLock.unlock()
+        capture.lock.lock()
+        capture.recordingFlag = active
+        capture.lock.unlock()
         isRecording = active
         if active {
             impactFeedback.impactOccurred()
@@ -141,20 +154,21 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func resetCapture() {
-        voxelGrid.reset()
-        stateLock.lock()
-        recordingFlag = false
-        trailPoints.removeAll()
-        sectorHits = Array(repeating: 0, count: 12)
-        elevationHits = Array(repeating: 0, count: 3)
-        healSamplesCollected = 0
-        keyframes.removeAll()
-        keyframeJPEGData.removeAll()
-        latestMeshPreviewVertices.removeAll()
-        if healRegion == nil {
-            targetAnchor = nil
+        capture.lock.lock()
+        let grid = capture.voxelGrid
+        capture.recordingFlag = false
+        capture.trailPoints.removeAll()
+        capture.sectorHits = Array(repeating: 0, count: 12)
+        capture.elevationHits = Array(repeating: 0, count: 3)
+        capture.healSamplesCollected = 0
+        capture.keyframes.removeAll()
+        capture.keyframeJPEGData.removeAll()
+        if capture.healRegion == nil {
+            capture.targetAnchor = nil
         }
-        stateLock.unlock()
+        capture.lock.unlock()
+
+        grid.reset()
         isRecording = false
         healProgress = 0
     }
@@ -167,16 +181,16 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
 
-        stateLock.lock()
-        let anchors = Array(latestMeshAnchors.values)
-        let capturedKeyframes = keyframes
-        let capturedImages = keyframeJPEGData
-        let anchorPos = targetAnchor
-        let cov = coaching.overallCoverage
-        stateLock.unlock()
+        capture.lock.lock()
+        let anchors = Array(capture.latestMeshAnchors.values)
+        let capturedKeyframes = capture.keyframes
+        let capturedImages = capture.keyframeJPEGData
+        let anchorPos = capture.targetAnchor
+        let grid = capture.voxelGrid
+        let currentMode = capture.scanMode
+        capture.lock.unlock()
 
-        let grid = voxelGrid
-        let currentMode = scanMode
+        let cov = coaching.overallCoverage
 
         return await Task.detached(priority: .userInitiated) {
             let rawMesh = MeshBuilder.buildWeldedMesh(from: anchors, voxelGrid: grid)
@@ -202,41 +216,40 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         let camForward = -SIMD3<Float>(camTransform.columns.2.x, camTransform.columns.2.y, camTransform.columns.2.z)
         let trackingState = frame.camera.trackingState
         let timestamp = frame.timestamp
+        let activeOverlayMode = currentOverlayModeBox.get()
 
-        stateLock.lock()
-        let alreadyBusy = isProcessingFrame
-        let currentlyRecording = recordingFlag
-        let currentMode = scanMode
-        let activeHeal = healRegion
-        let prevPos = lastCameraPosition
-        let prevTime = lastFrameTimestamp
-        let currentTarget = targetAnchor
-        let prevOverlayTime = lastOverlayRefreshTime
+        capture.lock.lock()
+        let alreadyBusy = capture.isProcessingFrame
+        let currentlyRecording = capture.recordingFlag
+        let currentMode = capture.scanMode
+        let activeHeal = capture.healRegion
+        let prevPos = capture.lastCameraPosition
+        let prevTime = capture.lastFrameTimestamp
+        let currentTarget = capture.targetAnchor
+        let prevOverlayTime = capture.lastOverlayRefreshTime
+        let grid = capture.voxelGrid
         if !alreadyBusy {
-            isProcessingFrame = true
+            capture.isProcessingFrame = true
         }
-        stateLock.unlock()
+        capture.lock.unlock()
 
-        // Always update renderer camera frame immediately at 60Hz
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.renderer?.update(
-                frame: frame,
-                overlayMode: self.overlayMode,
-                haloCenter: currentTarget,
-                haloRadius: activeHeal?.radius ?? (currentMode == .object ? 0.25 : 0),
-                isHealMode: activeHeal != nil
-            )
-        }
+        // Update live camera background immediately on Metal renderer
+        capture.renderer?.update(
+            frame: frame,
+            overlayMode: activeOverlayMode,
+            haloCenter: currentTarget,
+            haloRadius: activeHeal?.radius ?? (currentMode == .object ? 0.25 : 0),
+            isHealMode: activeHeal != nil
+        )
 
         guard !alreadyBusy else { return }
 
-        processingQueue.async { [weak self] in
+        capture.processingQueue.async { [weak self] in
             guard let self else { return }
             defer {
-                self.stateLock.lock()
-                self.isProcessingFrame = false
-                self.stateLock.unlock()
+                self.capture.lock.lock()
+                self.capture.isProcessingFrame = false
+                self.capture.lock.unlock()
             }
 
             let dt = prevTime > 0 ? max(0.001, timestamp - prevTime) : 0.033
@@ -260,14 +273,14 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
             let canCapture = currentlyRecording && trackingNormal && (activeHeal == nil || relocalized)
 
             if canCapture {
-                let inserted = self.ingestDepthPoints(frame: frame, mode: currentMode, healRegion: activeHeal)
+                let inserted = self.ingestDepthPoints(frame: frame, mode: currentMode, healRegion: activeHeal, grid: grid)
                 self.maybeCaptureKeyframe(frame: frame, camPos: camPos, camForward: camForward, speed: speed, healRegion: activeHeal)
 
-                self.stateLock.lock()
-                if self.trailPoints.last.map({ simd_distance($0, camPos) > 0.08 }) ?? true {
-                    self.trailPoints.append(camPos)
-                    if self.trailPoints.count > 240 {
-                        self.trailPoints.removeFirst()
+                self.capture.lock.lock()
+                if self.capture.trailPoints.last.map({ simd_distance($0, camPos) > 0.08 }) ?? true {
+                    self.capture.trailPoints.append(camPos)
+                    if self.capture.trailPoints.count > 240 {
+                        self.capture.trailPoints.removeFirst()
                     }
                 }
                 if let anchor = anchorPoint {
@@ -277,47 +290,47 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                         var angle = atan2(horiz.y, horiz.x)
                         if angle < 0 { angle += .pi * 2 }
                         let sector = min(11, max(0, Int((angle / (.pi * 2)) * 12.0)))
-                        self.sectorHits[sector] = min(1.0, self.sectorHits[sector] + 0.18)
+                        self.capture.sectorHits[sector] = min(1.0, self.capture.sectorHits[sector] + 0.18)
 
                         let pitch = atan2(offset.y, simd_length(horiz))
                         if pitch < -0.08 {
-                            self.elevationHits[0] = min(1.0, self.elevationHits[0] + 0.14)
+                            self.capture.elevationHits[0] = min(1.0, self.capture.elevationHits[0] + 0.14)
                         } else if pitch > 0.24 {
-                            self.elevationHits[2] = min(1.0, self.elevationHits[2] + 0.14)
+                            self.capture.elevationHits[2] = min(1.0, self.capture.elevationHits[2] + 0.14)
                         } else {
-                            self.elevationHits[1] = min(1.0, self.elevationHits[1] + 0.14)
+                            self.capture.elevationHits[1] = min(1.0, self.capture.elevationHits[1] + 0.14)
                         }
                     }
                 }
                 if activeHeal != nil {
-                    self.healSamplesCollected += max(1, inserted / 80)
+                    self.capture.healSamplesCollected += max(1, inserted / 80)
                 }
-                self.stateLock.unlock()
+                self.capture.lock.unlock()
             }
 
             let refreshNeeded = (timestamp - prevOverlayTime) > 0.18
             if refreshNeeded {
-                updatedPoints = self.voxelGrid.snapshotRenderVertices(maxCount: 70_000)
-                updatedMeshVerts = self.buildMeshOverlaySnapshot()
-                self.stateLock.lock()
-                updatedTrail = self.trailPoints
-                self.lastOverlayRefreshTime = timestamp
-                self.stateLock.unlock()
+                updatedPoints = grid.snapshotRenderVertices(maxCount: 70_000)
+                updatedMeshVerts = self.buildMeshOverlaySnapshot(grid: grid)
+                self.capture.lock.lock()
+                updatedTrail = self.capture.trailPoints
+                self.capture.lastOverlayRefreshTime = timestamp
+                self.capture.lock.unlock()
             }
 
-            self.stateLock.lock()
-            self.lastCameraPosition = camPos
-            self.lastCameraForward = camForward
-            self.lastFrameTimestamp = timestamp
-            self.targetAnchor = anchorPoint
-            let sectors = self.sectorHits
-            let elevations = self.elevationHits
-            let kfCount = self.keyframes.count
-            let triCount = self.latestMeshAnchors.values.reduce(0) { $0 + $1.geometry.faces.count }
-            let healSamples = self.healSamplesCollected
-            self.stateLock.unlock()
+            self.capture.lock.lock()
+            self.capture.lastCameraPosition = camPos
+            self.capture.lastCameraForward = camForward
+            self.capture.lastFrameTimestamp = timestamp
+            self.capture.targetAnchor = anchorPoint
+            let sectors = self.capture.sectorHits
+            let elevations = self.capture.elevationHits
+            let kfCount = self.capture.keyframes.count
+            let triCount = self.capture.latestMeshAnchors.values.reduce(0) { $0 + $1.geometry.faces.count }
+            let healSamples = self.capture.healSamplesCollected
+            self.capture.lock.unlock()
 
-            let ptCount = self.voxelGrid.count
+            let ptCount = grid.count
             let sectorAvg = sectors.reduce(0, +) / Float(sectors.count)
             let elevAvg = elevations.reduce(0, +) / Float(elevations.count)
             let overallCov: Float = currentMode == .object
@@ -350,7 +363,20 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 guidanceHint: hint
             )
 
-            let healPct = activeHeal != nil ? min(1.0, Float(healSamples) / 45.0) : 0
+            let healPct: Float = activeHeal != nil ? min(1.0, Float(healSamples) / 45.0) : 0
+
+            if updatedPoints != nil || updatedMeshVerts != nil || updatedTrail != nil {
+                self.capture.renderer?.update(
+                    frame: nil,
+                    overlayMode: self.currentOverlayModeBox.get(),
+                    pointVertices: updatedPoints,
+                    meshVertices: updatedMeshVerts,
+                    cameraTrail: updatedTrail,
+                    haloCenter: anchorPoint,
+                    haloRadius: activeHeal?.radius ?? (currentMode == .object ? 0.25 : 0),
+                    isHealMode: activeHeal != nil
+                )
+            }
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -363,18 +389,6 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                     }
                     self.healProgress = healPct
                 }
-                if updatedPoints != nil || updatedMeshVerts != nil || updatedTrail != nil {
-                    self.renderer?.update(
-                        frame: nil,
-                        overlayMode: self.overlayMode,
-                        pointVertices: updatedPoints,
-                        meshVertices: updatedMeshVerts,
-                        cameraTrail: updatedTrail,
-                        haloCenter: anchorPoint,
-                        haloRadius: activeHeal?.radius ?? (currentMode == .object ? 0.25 : 0),
-                        isHealMode: activeHeal != nil
-                    )
-                }
             }
         }
     }
@@ -382,25 +396,25 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
     nonisolated func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
         let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
         guard !meshAnchors.isEmpty else { return }
-        stateLock.lock()
-        for a in meshAnchors { latestMeshAnchors[a.identifier] = a }
-        stateLock.unlock()
+        capture.lock.lock()
+        for a in meshAnchors { capture.latestMeshAnchors[a.identifier] = a }
+        capture.lock.unlock()
     }
 
     nonisolated func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
         let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
         guard !meshAnchors.isEmpty else { return }
-        stateLock.lock()
-        for a in meshAnchors { latestMeshAnchors[a.identifier] = a }
-        stateLock.unlock()
+        capture.lock.lock()
+        for a in meshAnchors { capture.latestMeshAnchors[a.identifier] = a }
+        capture.lock.unlock()
     }
 
     nonisolated func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
         let meshIDs = anchors.compactMap { ($0 as? ARMeshAnchor)?.identifier }
         guard !meshIDs.isEmpty else { return }
-        stateLock.lock()
-        for id in meshIDs { latestMeshAnchors.removeValue(forKey: id) }
-        stateLock.unlock()
+        capture.lock.lock()
+        for id in meshIDs { capture.latestMeshAnchors.removeValue(forKey: id) }
+        capture.lock.unlock()
     }
 
     // MARK: - Depth & Keyframe Ingestion
@@ -438,7 +452,8 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
     nonisolated private func ingestDepthPoints(
         frame: ARFrame,
         mode: ScanMode,
-        healRegion: HealRegion?
+        healRegion: HealRegion?,
+        grid: SpatialVoxelGrid
     ) -> Int {
         guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth,
               let confMap = depthData.confidenceMap else {
@@ -498,7 +513,6 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 let z = depthRow[dx]
                 guard z.isFinite, z > 0.18, z < maxRange else { continue }
 
-                // Unproject depth pixel into ARKit camera space (-Z forward, +Y up, +X right)
                 let xCam = (Float(dx) - cx) * z / fx
                 let yCam = -((Float(dy) - cy) * z / fy)
                 let camPt = SIMD4<Float>(xCam, yCam, -z, 1.0)
@@ -511,7 +525,6 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                     }
                 }
 
-                // Sample RGB color from YCbCr camera planes
                 let ix = min(imgW - 1, max(0, Int(Float(dx) / scaleX)))
                 let iy = min(imgH - 1, max(0, Int(Float(dy) / scaleY)))
                 let yVal = Float(yBase.advanced(by: iy * yStride + ix).assumingMemoryBound(to: UInt8.self).pointee) / 255.0
@@ -525,7 +538,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
 
                 let confWeight: Float = confLevel == 2 ? 1.0 : 0.48
                 let distFalloff = max(0.25, 1.0 - (z / (maxRange * 1.2)))
-                voxelGrid.insert(
+                grid.insert(
                     position: worldPos,
                     color: SIMD3<Float>(r, g, b),
                     confidence: confWeight * distFalloff,
@@ -544,14 +557,13 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         speed: Float,
         healRegion: HealRegion?
     ) {
-        // Avoid motion-blurred keyframes
         guard speed < 0.35 else { return }
 
-        stateLock.lock()
-        let count = keyframes.count
-        let lastPos = lastKeyframePosition
-        let lastFwd = lastKeyframeForward
-        stateLock.unlock()
+        capture.lock.lock()
+        let count = capture.keyframes.count
+        let lastPos = capture.lastKeyframePosition
+        let lastFwd = capture.lastKeyframeForward
+        capture.lock.unlock()
 
         let maxKFs = healRegion != nil ? 24 : 48
         guard count < maxKFs else { return }
@@ -564,7 +576,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         guard sharpness > 12.0 || count < 4 else { return }
 
         let ciImage = CIImage(cvPixelBuffer: frame.capturedImage)
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+        guard let cgImage = capture.ciContext.createCGImage(ciImage, from: ciImage.extent),
               let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.85) else {
             return
         }
@@ -582,12 +594,12 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
             cameraPosition: [camPos.x, camPos.y, camPos.z]
         )
 
-        stateLock.lock()
-        keyframes.append(record)
-        keyframeJPEGData[id] = jpeg
-        lastKeyframePosition = camPos
-        lastKeyframeForward = camForward
-        stateLock.unlock()
+        capture.lock.lock()
+        capture.keyframes.append(record)
+        capture.keyframeJPEGData[id] = jpeg
+        capture.lastKeyframePosition = camPos
+        capture.lastKeyframeForward = camForward
+        capture.lock.unlock()
     }
 
     nonisolated private func computeSharpness(pixelBuffer: CVPixelBuffer) -> Float {
@@ -614,10 +626,10 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         return count > 0 ? sqrt(sumSq / Float(count)) : 0
     }
 
-    nonisolated private func buildMeshOverlaySnapshot() -> [(SIMD4<Float>, SIMD4<Float>)] {
-        stateLock.lock()
-        let anchors = Array(latestMeshAnchors.values)
-        stateLock.unlock()
+    nonisolated private func buildMeshOverlaySnapshot(grid: SpatialVoxelGrid) -> [(SIMD4<Float>, SIMD4<Float>)] {
+        capture.lock.lock()
+        let anchors = Array(capture.latestMeshAnchors.values)
+        capture.lock.unlock()
         guard !anchors.isEmpty else { return [] }
 
         var out: [(SIMD4<Float>, SIMD4<Float>)] = []
@@ -652,12 +664,9 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                     if vi < nSrc.count {
                         memcpy(&localN, nPtr.advanced(by: vi * nSrc.stride), MemoryLayout<SIMD3<Float>>.size)
                     }
-                    let worldN = simd_normalize(SIMD3<Float>(
-                        (tMat * SIMD4<Float>(localN.x, localN.y, localN.z, 0)).x,
-                        (tMat * SIMD4<Float>(localN.x, localN.y, localN.z, 0)).y,
-                        (tMat * SIMD4<Float>(localN.x, localN.y, localN.z, 0)).z
-                    ))
-                    let conf = voxelGrid.localConfidence(near: worldPos)
+                    let wn4 = tMat * SIMD4<Float>(localN.x, localN.y, localN.z, 0)
+                    let worldN = simd_normalize(SIMD3<Float>(wn4.x, wn4.y, wn4.z))
+                    let conf = grid.localConfidence(near: worldPos)
                     out.append((
                         SIMD4<Float>(worldPos.x, worldPos.y, worldPos.z, conf),
                         SIMD4<Float>(worldN.x, worldN.y, worldN.z, 0)
@@ -751,5 +760,22 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
             return "Tilt slightly higher & lower to capture top and base edges"
         }
         return "Great coverage! Tap Finish whenever you're ready"
+    }
+}
+
+private final class OverlayModeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var mode: LiveOverlayMode = .coverageOverlay
+
+    func set(_ newValue: LiveOverlayMode) {
+        lock.lock()
+        mode = newValue
+        lock.unlock()
+    }
+
+    func get() -> LiveOverlayMode {
+        lock.lock()
+        defer { lock.unlock() }
+        return mode
     }
 }

@@ -232,7 +232,7 @@ final class SpatialVoxelGrid {
 
         for (key, acc) in snapshot {
             guard acc.observations >= minObservations else { continue }
-            if applyOutlierFilter && snapshot.count > 64 && acc.observations == 1 {
+            if applyOutlierFilter && snapshot.count > 16 && acc.observations == 1 {
                 var neighborHits = 0
                 for dx in Int32(-1)...Int32(1) {
                     for dy in Int32(-1)...Int32(1) {

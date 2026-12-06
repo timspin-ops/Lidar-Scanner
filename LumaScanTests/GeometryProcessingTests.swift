@@ -7,25 +7,20 @@ final class GeometryProcessingTests: XCTestCase {
     func testSpatialVoxelGridDeduplicatesAndFiltersOutliers() {
         let grid = SpatialVoxelGrid(voxelSize: 0.01)
 
-        // Insert a dense 3x3 cluster of observations
-        for x in 0..<3 {
-            for y in 0..<3 {
-                let pos = SIMD3<Float>(Float(x) * 0.008, Float(y) * 0.008, 0)
+        // Insert a dense 10x10 cluster (100 distinct voxels) with repeated observations
+        for x in 0..<10 {
+            for y in 0..<10 {
+                let pos = SIMD3<Float>(Float(x) * 0.01 + 0.002, Float(y) * 0.01 + 0.002, 0.002)
                 grid.insert(position: pos, color: SIMD3<Float>(0.2, 0.8, 0.9), confidence: 0.9)
                 grid.insert(position: pos + SIMD3<Float>(0.001, 0, 0), color: SIMD3<Float>(0.2, 0.8, 0.9), confidence: 0.9)
             }
         }
         // Insert an isolated single-observation outlier far away
-        for i in 0..<70 {
-            let p = SIMD3<Float>(Float(i % 8) * 0.009, Float(i / 8) * 0.009, 0.009)
-            grid.insert(position: p, color: SIMD3<Float>(0.2, 0.8, 0.9), confidence: 0.9)
-            grid.insert(position: p, color: SIMD3<Float>(0.2, 0.8, 0.9), confidence: 0.9)
-        }
         grid.insert(position: SIMD3<Float>(4.0, 4.0, 4.0), color: SIMD3<Float>(1, 0, 0), confidence: 0.4)
 
         let cloud = grid.extractPointCloud(minObservations: 1, applyOutlierFilter: true)
         XCTAssertFalse(cloud.points.contains(where: { $0.position.x > 3.0 }), "Isolated flying pixel should be filtered out")
-        XCTAssertGreaterThan(cloud.count, 10)
+        XCTAssertEqual(cloud.count, 100)
     }
 
     func testMeshBuilderWeldsChunkSeamsAndSerializes() throws {

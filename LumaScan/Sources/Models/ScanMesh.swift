@@ -5,6 +5,7 @@ struct ScanMesh: Equatable {
     var vertices: [SIMD3<Float>]
     var normals: [SIMD3<Float>]
     var colors: [SIMD3<Float>]
+    var uvs: [SIMD2<Float>]
     var triangles: [SIMD3<UInt32>]
     var faceClassifications: [UInt8]
     var vertexConfidences: [Float]
@@ -14,6 +15,7 @@ struct ScanMesh: Equatable {
         vertices: [SIMD3<Float>] = [],
         normals: [SIMD3<Float>] = [],
         colors: [SIMD3<Float>] = [],
+        uvs: [SIMD2<Float>] = [],
         triangles: [SIMD3<UInt32>] = [],
         faceClassifications: [UInt8] = [],
         vertexConfidences: [Float] = [],
@@ -22,6 +24,7 @@ struct ScanMesh: Equatable {
         self.vertices = vertices
         self.normals = normals
         self.colors = colors
+        self.uvs = uvs
         self.triangles = triangles
         self.faceClassifications = faceClassifications
         self.vertexConfidences = vertexConfidences
@@ -32,6 +35,10 @@ struct ScanMesh: Equatable {
         vertices.isEmpty || triangles.isEmpty
     }
 
+    var hasUVs: Bool {
+        !vertices.isEmpty && uvs.count == vertices.count
+    }
+
     mutating func ensureConsistentAttributes() {
         let vCount = vertices.count
         if normals.count != vCount {
@@ -40,6 +47,9 @@ struct ScanMesh: Equatable {
         }
         if colors.count != vCount {
             colors = Array(repeating: SIMD3<Float>(0.78, 0.80, 0.84), count: vCount)
+        }
+        if !uvs.isEmpty && uvs.count != vCount {
+            uvs = []
         }
         if vertexConfidences.count != vCount {
             vertexConfidences = Array(repeating: 0.7, count: vCount)
@@ -142,10 +152,12 @@ struct ScanMesh: Equatable {
     /// Returns a compact copy keeping only vertices referenced by surviving triangles.
     func compacted() -> ScanMesh {
         guard !triangles.isEmpty else { return ScanMesh() }
+        let keepUVs = hasUVs
         var remap = Array(repeating: UInt32.max, count: vertices.count)
         var newVertices: [SIMD3<Float>] = []
         var newNormals: [SIMD3<Float>] = []
         var newColors: [SIMD3<Float>] = []
+        var newUVs: [SIMD2<Float>] = []
         var newConf: [Float] = []
         var newHealed: [Bool] = []
         var newTriangles: [SIMD3<UInt32>] = []
@@ -163,6 +175,9 @@ struct ScanMesh: Equatable {
                 newVertices.append(vertices[i])
                 newNormals.append(i < normals.count ? normals[i] : SIMD3<Float>(0, 1, 0))
                 newColors.append(i < colors.count ? colors[i] : SIMD3<Float>(0.78, 0.80, 0.84))
+                if keepUVs {
+                    newUVs.append(uvs[i])
+                }
                 newConf.append(i < vertexConfidences.count ? vertexConfidences[i] : 0.7)
                 newHealed.append(i < vertexIsHealed.count ? vertexIsHealed[i] : false)
             }
@@ -183,6 +198,7 @@ struct ScanMesh: Equatable {
             vertices: newVertices,
             normals: newNormals,
             colors: newColors,
+            uvs: newUVs,
             triangles: newTriangles,
             faceClassifications: newFaceClasses,
             vertexConfidences: newConf,
@@ -190,7 +206,7 @@ struct ScanMesh: Equatable {
         )
     }
 
-    // MARK: - Binary Serialization ("LMSA" v1)
+    // MARK: - Binary Serialization ("LMSA" v1 & v2)
 
     enum SerializationError: Error {
         case invalidHeader
@@ -202,18 +218,25 @@ struct ScanMesh: Equatable {
         mesh.ensureConsistentAttributes()
         let vCount = UInt32(mesh.vertices.count)
         let tCount = UInt32(mesh.triangles.count)
+        let writeUVs = mesh.hasUVs
+        let version: UInt32 = writeUVs ? 2 : 1
 
         var data = Data()
-        data.reserveCapacity(16 + Int(vCount) * 41 + Int(tCount) * 13)
-        // 4-byte magic + 4-byte version + vertexCount + triangleCount
+        data.reserveCapacity(16 + Int(vCount) * (writeUVs ? 49 : 41) + Int(tCount) * 13)
         data.append(contentsOf: [0x4C, 0x4D, 0x53, 0x41]) // "LMSA"
-        appendUInt32(&data, 1)
+        appendUInt32(&data, version)
         appendUInt32(&data, vCount)
         appendUInt32(&data, tCount)
 
         for v in mesh.vertices { appendSIMD3Float(&data, v) }
         for n in mesh.normals { appendSIMD3Float(&data, n) }
         for c in mesh.colors { appendSIMD3Float(&data, c) }
+        if writeUVs {
+            for uv in mesh.uvs {
+                appendFloat(&data, uv.x)
+                appendFloat(&data, uv.y)
+            }
+        }
         for f in mesh.vertexConfidences { appendFloat(&data, f) }
         for h in mesh.vertexIsHealed { data.append(h ? 1 : 0) }
         for t in mesh.triangles {
@@ -232,17 +255,20 @@ struct ScanMesh: Equatable {
 
         var offset = 4
         let version = try readUInt32(data, offset: &offset)
-        guard version == 1 else { throw SerializationError.invalidHeader }
+        guard version == 1 || version == 2 else { throw SerializationError.invalidHeader }
 
         let vCount = Int(try readUInt32(data, offset: &offset))
         let tCount = Int(try readUInt32(data, offset: &offset))
+        let hasUVSection = (version == 2)
 
-        let expectedSize = 16 + vCount * (12 + 12 + 12 + 4 + 1) + tCount * (12 + 1)
+        let perVertexBytes = 12 + 12 + 12 + (hasUVSection ? 8 : 0) + 4 + 1
+        let expectedSize = 16 + vCount * perVertexBytes + tCount * 13
         guard data.count >= expectedSize else { throw SerializationError.corruptedPayload }
 
         var vertices: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
         var colors: [SIMD3<Float>] = []
+        var uvs: [SIMD2<Float>] = []
         var confidences: [Float] = []
         var healed: [Bool] = []
         var triangles: [SIMD3<UInt32>] = []
@@ -251,6 +277,7 @@ struct ScanMesh: Equatable {
         vertices.reserveCapacity(vCount)
         normals.reserveCapacity(vCount)
         colors.reserveCapacity(vCount)
+        if hasUVSection { uvs.reserveCapacity(vCount) }
         confidences.reserveCapacity(vCount)
         healed.reserveCapacity(vCount)
         triangles.reserveCapacity(tCount)
@@ -259,6 +286,13 @@ struct ScanMesh: Equatable {
         for _ in 0..<vCount { vertices.append(try readSIMD3Float(data, offset: &offset)) }
         for _ in 0..<vCount { normals.append(try readSIMD3Float(data, offset: &offset)) }
         for _ in 0..<vCount { colors.append(try readSIMD3Float(data, offset: &offset)) }
+        if hasUVSection {
+            for _ in 0..<vCount {
+                let u = try readFloat(data, offset: &offset)
+                let v = try readFloat(data, offset: &offset)
+                uvs.append(SIMD2<Float>(u, v))
+            }
+        }
         for _ in 0..<vCount { confidences.append(try readFloat(data, offset: &offset)) }
         for _ in 0..<vCount {
             healed.append(data[offset] != 0)
@@ -276,6 +310,7 @@ struct ScanMesh: Equatable {
             vertices: vertices,
             normals: normals,
             colors: colors,
+            uvs: uvs,
             triangles: triangles,
             faceClassifications: faceClasses,
             vertexConfidences: confidences,

@@ -14,14 +14,16 @@ enum MeshTexturer {
         let rgbaBytes: [UInt8]
         let width: Int
         let height: Int
+        let depthMap: KeyframeDepthMap?
     }
 
-    /// Projects mesh vertices into sharp RGB keyframes using normal-angle & sharpness weighting,
-    /// falling back to the nearest voxel point cloud color when occluded or unframed.
+    /// Projects mesh vertices into sharp RGB keyframes using occlusion + normal-angle + sharpness weighting,
+    /// falling back to the nearest voxel point cloud / TSDF color when occluded or unframed.
     static func colorizeMesh(
         _ mesh: inout ScanMesh,
         keyframes: [KeyframeRecord],
         imagesByID: [UUID: CGImage],
+        depthMapsByID: [UUID: KeyframeDepthMap] = [:],
         fallbackCloud: PointCloudData,
         onlyInsideRegion: HealRegion? = nil
     ) {
@@ -45,12 +47,12 @@ enum MeshTexturer {
                 cameraForward: simd_normalize(camFwd),
                 rgbaBytes: rgba.bytes,
                 width: rgba.width,
-                height: rgba.height
+                height: rgba.height,
+                depthMap: depthMapsByID[kf.id]
             )
         }
 
-        // Spatial lookup bucket for fallback cloud colors
-        let bucketSize: Float = 0.03
+        let bucketSize: Float = 0.025
         var cloudBuckets: [SIMD3<Int32>: ColoredPoint] = [:]
         cloudBuckets.reserveCapacity(fallbackCloud.points.count / 2)
         for pt in fallbackCloud.points {
@@ -85,10 +87,9 @@ enum MeshTexturer {
                 let viewDir = toCam / dist
 
                 let facing = simd_dot(normal, viewDir)
-                guard facing > 0.12 else { continue }
+                guard facing > 0.14 else { continue }
 
                 let camSpace4 = kf.viewMatrix * SIMD4<Float>(pos.x, pos.y, pos.z, 1.0)
-                // In ARKit camera space, visible points have negative Z
                 let depth = -camSpace4.z
                 guard depth > 0.12 else { continue }
 
@@ -107,12 +108,18 @@ enum MeshTexturer {
                 let iy = Int(v.rounded())
                 guard ix >= 2, ix < kf.width - 2, iy >= 2, iy < kf.height - 2 else { continue }
 
-                // Center framing bonus
+                if let dMap = kf.depthMap,
+                   let measured = dMap.sampleBilinear(u: u / Float(kf.width), v: v / Float(kf.height)) {
+                    if depth > measured + 0.065 {
+                        continue
+                    }
+                }
+
                 let nx = (u / Float(kf.width)) - 0.5
                 let ny = (v / Float(kf.height)) - 0.5
                 let centerWeight = max(0.15, 1.0 - 1.4 * sqrt(nx * nx + ny * ny))
-                let sharpnessWeight = min(2.0, max(0.4, kf.record.sharpnessScore / 25.0))
-                let weight = facing * centerWeight * sharpnessWeight / (0.3 + dist)
+                let sharpnessWeight = min(2.0, max(0.4, kf.record.sharpnessScore / 24.0))
+                let weight = (facing * facing) * centerWeight * sharpnessWeight / (0.28 + dist)
 
                 let offset = (iy * kf.width + ix) * 4
                 let r = Float(kf.rgbaBytes[offset]) / 255.0
@@ -139,8 +146,12 @@ enum MeshTexturer {
         }
     }
 
-    /// Builds a SceneKit geometry node for interactive inspection in SwiftUI.
-    static func makeSceneKitNode(mesh: ScanMesh, renderMode: ScanViewRenderMode) -> SCNNode {
+    /// Builds a SceneKit geometry node for interactive inspection & USDZ export.
+    static func makeSceneKitNode(
+        mesh: ScanMesh,
+        renderMode: ScanViewRenderMode,
+        textureImage: UIImage? = nil
+    ) -> SCNNode {
         var m = mesh
         m.ensureConsistentAttributes()
         guard !m.vertices.isEmpty, !m.triangles.isEmpty else { return SCNNode() }
@@ -169,38 +180,59 @@ enum MeshTexturer {
             dataStride: MemoryLayout<SIMD3<Float>>.stride
         )
 
-        let displayColors: [SIMD3<Float>] = {
-            switch renderMode {
-            case .textured, .pointCloud:
-                return m.colors
-            case .wireframe:
-                return Array(repeating: SIMD3<Float>(0.22, 0.86, 0.96), count: m.vertices.count)
-            case .qualityHeatmap:
-                return (0..<m.vertices.count).map { idx in
-                    if m.vertexIsHealed[idx] {
-                        return SIMD3<Float>(0.68, 0.42, 0.98) // Violet for auto-healed cuts
-                    }
-                    let c = simd_clamp(m.vertexConfidences[idx], 0, 1)
-                    if c < 0.5 {
-                        return simd_mix(SIMD3<Float>(0.98, 0.28, 0.24), SIMD3<Float>(0.98, 0.78, 0.18), SIMD3<Float>(repeating: c * 2.0))
-                    } else {
-                        return simd_mix(SIMD3<Float>(0.98, 0.78, 0.18), SIMD3<Float>(0.15, 0.88, 0.58), SIMD3<Float>(repeating: (c - 0.5) * 2.0))
+        let useUVTexture = (renderMode == .textured && m.hasUVs && textureImage != nil)
+
+        var sources: [SCNGeometrySource] = [vertexSource, normalSource]
+        if useUVTexture {
+            let uvData = Data(bytes: m.uvs, count: m.uvs.count * MemoryLayout<SIMD2<Float>>.stride)
+            let uvSource = SCNGeometrySource(
+                data: uvData,
+                semantic: .texcoord,
+                vectorCount: m.uvs.count,
+                usesFloatComponents: true,
+                componentsPerVector: 2,
+                bytesPerComponent: MemoryLayout<Float>.size,
+                dataOffset: 0,
+                dataStride: MemoryLayout<SIMD2<Float>>.stride
+            )
+            sources.append(uvSource)
+        } else {
+            let displayColors: [SIMD3<Float>] = {
+                switch renderMode {
+                case .textured, .pointCloud:
+                    return m.colors
+                case .clay:
+                    return Array(repeating: SIMD3<Float>(0.84, 0.83, 0.80), count: m.vertices.count)
+                case .wireframe:
+                    return Array(repeating: SIMD3<Float>(0.88, 0.91, 0.96), count: m.vertices.count)
+                case .qualityHeatmap:
+                    return (0..<m.vertices.count).map { idx in
+                        if m.vertexIsHealed[idx] {
+                            return SIMD3<Float>(0.68, 0.42, 0.98)
+                        }
+                        let c = simd_clamp(m.vertexConfidences[idx], 0, 1)
+                        if c < 0.5 {
+                            return simd_mix(SIMD3<Float>(0.96, 0.28, 0.24), SIMD3<Float>(0.98, 0.72, 0.20), SIMD3<Float>(repeating: c * 2.0))
+                        } else {
+                            return simd_mix(SIMD3<Float>(0.98, 0.72, 0.20), SIMD3<Float>(0.18, 0.84, 0.56), SIMD3<Float>(repeating: (c - 0.5) * 2.0))
+                        }
                     }
                 }
-            }
-        }()
+            }()
 
-        let cData = Data(bytes: displayColors, count: displayColors.count * MemoryLayout<SIMD3<Float>>.stride)
-        let colorSource = SCNGeometrySource(
-            data: cData,
-            semantic: .color,
-            vectorCount: displayColors.count,
-            usesFloatComponents: true,
-            componentsPerVector: 3,
-            bytesPerComponent: MemoryLayout<Float>.size,
-            dataOffset: 0,
-            dataStride: MemoryLayout<SIMD3<Float>>.stride
-        )
+            let cData = Data(bytes: displayColors, count: displayColors.count * MemoryLayout<SIMD3<Float>>.stride)
+            let colorSource = SCNGeometrySource(
+                data: cData,
+                semantic: .color,
+                vectorCount: displayColors.count,
+                usesFloatComponents: true,
+                componentsPerVector: 3,
+                bytesPerComponent: MemoryLayout<Float>.size,
+                dataOffset: 0,
+                dataStride: MemoryLayout<SIMD3<Float>>.stride
+            )
+            sources.append(colorSource)
+        }
 
         var flatIndices: [UInt32] = []
         flatIndices.reserveCapacity(m.triangles.count * 3)
@@ -217,22 +249,30 @@ enum MeshTexturer {
             bytesPerIndex: MemoryLayout<UInt32>.size
         )
 
-        let geometry = SCNGeometry(sources: [vertexSource, normalSource, colorSource], elements: [element])
+        let geometry = SCNGeometry(sources: sources, elements: [element])
         let material = SCNMaterial()
-        material.diffuse.contents = UIColor.white
         material.isDoubleSided = true
 
         switch renderMode {
         case .wireframe:
             material.lightingModel = .constant
+            material.diffuse.contents = UIColor.white
             material.fillMode = .lines
         case .qualityHeatmap:
             material.lightingModel = .lambert
+            material.diffuse.contents = UIColor.white
+            material.fillMode = .fill
+        case .clay:
+            material.lightingModel = .physicallyBased
+            material.diffuse.contents = UIColor(white: 0.86, alpha: 1.0)
+            material.roughness.contents = 0.78
+            material.metalness.contents = 0.02
             material.fillMode = .fill
         case .textured, .pointCloud:
-            material.lightingModel = .blinn
-            material.specular.contents = UIColor(white: 0.18, alpha: 1)
-            material.shininess = 0.15
+            material.lightingModel = .physicallyBased
+            material.diffuse.contents = useUVTexture ? textureImage : UIColor.white
+            material.roughness.contents = 0.72
+            material.metalness.contents = 0.04
             material.fillMode = .fill
         }
         geometry.materials = [material]
@@ -279,9 +319,9 @@ enum MeshTexturer {
             primitiveCount: positions.count,
             bytesPerIndex: MemoryLayout<UInt32>.size
         )
-        elem.pointSize = 4.5
+        elem.pointSize = 4.0
         elem.minimumPointScreenSpaceRadius = 2.0
-        elem.maximumPointScreenSpaceRadius = 7.0
+        elem.maximumPointScreenSpaceRadius = 6.5
 
         let geometry = SCNGeometry(sources: [vSrc, cSrc], elements: [elem])
         let mat = SCNMaterial()
@@ -291,58 +331,68 @@ enum MeshTexturer {
         return SCNNode(geometry: geometry)
     }
 
-    /// Renders a clean thumbnail JPEG offscreen using SceneKit when saving a scan.
+    /// Renders a clean studio-lit thumbnail JPEG offscreen using SceneKit when saving or updating a scan.
     @MainActor
-    static func renderThumbnail(mesh: ScanMesh, size: CGSize = CGSize(width: 480, height: 480)) -> Data? {
+    static func renderThumbnail(
+        mesh: ScanMesh,
+        textureImage: UIImage? = nil,
+        size: CGSize = CGSize(width: 600, height: 750)
+    ) -> Data? {
         guard !mesh.isEmpty else { return nil }
         let scene = SCNScene()
-        scene.background.contents = UIColor(red: 0.06, green: 0.08, blue: 0.13, alpha: 1.0)
+        scene.background.contents = UIColor(red: 0.07, green: 0.07, blue: 0.08, alpha: 1.0)
 
-        let modelNode = makeSceneKitNode(mesh: mesh, renderMode: .textured)
+        let modelNode = makeSceneKitNode(mesh: mesh, renderMode: .textured, textureImage: textureImage)
         let center = mesh.centroid()
         modelNode.position = SCNVector3(-center.x, -center.y, -center.z)
         scene.rootNode.addChildNode(modelNode)
 
         let bounds = mesh.boundingBox()
         let extent = simd_length(bounds.max - bounds.min)
-        let camDist = max(0.6, extent * 1.45)
+        let camDist = max(0.55, extent * 1.42)
 
         let camNode = SCNNode()
         camNode.camera = SCNCamera()
         camNode.camera?.zNear = 0.02
-        camNode.camera?.zFar = 50
-        camNode.position = SCNVector3(camDist * 0.55, camDist * 0.42, camDist * 0.78)
+        camNode.camera?.zFar = 60
+        camNode.position = SCNVector3(camDist * 0.52, camDist * 0.38, camDist * 0.80)
         camNode.look(at: SCNVector3Zero)
         scene.rootNode.addChildNode(camNode)
 
-        let lightNode = SCNNode()
-        lightNode.light = SCNLight()
-        lightNode.light?.type = .omni
-        lightNode.light?.intensity = 900
-        lightNode.position = SCNVector3(camDist, camDist * 1.2, camDist)
-        scene.rootNode.addChildNode(lightNode)
+        let keyLight = SCNNode()
+        keyLight.light = SCNLight()
+        keyLight.light?.type = .directional
+        keyLight.light?.intensity = 1050
+        keyLight.eulerAngles = SCNVector3(-Float.pi / 3, Float.pi / 4, 0)
+        scene.rootNode.addChildNode(keyLight)
+
+        let rimLight = SCNNode()
+        rimLight.light = SCNLight()
+        rimLight.light?.type = .directional
+        rimLight.light?.intensity = 550
+        rimLight.eulerAngles = SCNVector3(Float.pi / 5, -Float.pi * 0.75, 0)
+        scene.rootNode.addChildNode(rimLight)
 
         let ambient = SCNNode()
         ambient.light = SCNLight()
         ambient.light?.type = .ambient
-        ambient.light?.intensity = 520
+        ambient.light?.intensity = 620
         scene.rootNode.addChildNode(ambient)
 
         let renderer = SCNRenderer(device: nil, options: nil)
         renderer.scene = scene
         renderer.pointOfView = camNode
         let image = renderer.snapshot(atTime: 0, with: size, antialiasingMode: .multisampling4X)
-        return image.jpegData(compressionQuality: 0.85)
+        return image.jpegData(compressionQuality: 0.88)
     }
 
     // MARK: - CGImage RGBA Extraction
 
     private static func extractRGBABytes(from cgImage: CGImage) -> (bytes: [UInt8], width: Int, height: Int)? {
-        // Downsample keyframes to max 720px on longest edge for fast CPU projection
         let origW = cgImage.width
         let origH = cgImage.height
         let maxDim = max(origW, origH)
-        let scale = maxDim > 720 ? (720.0 / Float(maxDim)) : 1.0
+        let scale = maxDim > 1080 ? (1080.0 / Float(maxDim)) : 1.0
         let width = max(1, Int(Float(origW) * scale))
         let height = max(1, Int(Float(origH) * scale))
 
@@ -362,7 +412,7 @@ enum MeshTexturer {
             return nil
         }
 
-        ctx.interpolationQuality = .medium
+        ctx.interpolationQuality = .high
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         return (bytes, width, height)
     }

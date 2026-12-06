@@ -1,16 +1,27 @@
 import SwiftUI
 
+enum ActiveCaptureFlow: Identifiable {
+    case scanner(ScanMode)
+    case processing(CapturedScanPayload)
+
+    var id: String {
+        switch self {
+        case .scanner(let mode): return "scanner-\(mode.rawValue)"
+        case .processing: return "processing"
+        }
+    }
+}
+
 struct RootView: View {
     @EnvironmentObject private var store: ScanStore
     @State private var selectedScan: ScanMetadata?
-    @State private var activeScanMode: ScanMode?
-    @State private var pendingPayload: CapturedScanPayload?
+    @State private var activeFlow: ActiveCaptureFlow?
 
     var body: some View {
         NavigationStack {
             ScanLibraryView(
                 onStartScan: { mode in
-                    activeScanMode = mode
+                    activeFlow = .scanner(mode)
                 },
                 onOpenScan: { meta in
                     selectedScan = meta
@@ -20,31 +31,32 @@ struct RootView: View {
                 ScanDetailView(initialMetadata: meta)
             }
         }
-        .fullScreenCover(item: $activeScanMode) { mode in
-            ScannerView(mode: mode) { payload in
-                activeScanMode = nil
-                pendingPayload = payload
-            } onCancel: {
-                activeScanMode = nil
-            }
-        }
-        .fullScreenCover(item: Binding(
-            get: { pendingPayload.map { IdentifiablePayload(payload: $0) } },
-            set: { if $0 == nil { pendingPayload = nil } }
-        )) { item in
-            ProcessingView(payload: item.payload) { savedMeta in
-                pendingPayload = nil
-                selectedScan = savedMeta
-            } onCancel: {
-                pendingPayload = nil
+        .fullScreenCover(item: $activeFlow) { flow in
+            switch flow {
+            case .scanner(let mode):
+                ScannerView(
+                    initialMode: mode,
+                    onFinish: { payload in
+                        activeFlow = .processing(payload)
+                    },
+                    onCancel: {
+                        activeFlow = nil
+                    }
+                )
+            case .processing(let payload):
+                ProcessingView(
+                    payload: payload,
+                    onComplete: { savedMeta in
+                        activeFlow = nil
+                        selectedScan = savedMeta
+                    },
+                    onCancel: {
+                        activeFlow = nil
+                    }
+                )
             }
         }
     }
-}
-
-private struct IdentifiablePayload: Identifiable {
-    let id = UUID()
-    let payload: CapturedScanPayload
 }
 
 extension ScanMetadata: Hashable {

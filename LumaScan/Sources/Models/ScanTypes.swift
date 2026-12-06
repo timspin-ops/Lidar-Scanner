@@ -1,47 +1,84 @@
 import Foundation
 import simd
 
-/// Scanning preset optimized for either isolated objects or full rooms/spaces.
+/// Scanning preset optimized for isolated objects, full rooms/spaces, or dark/night vision.
 enum ScanMode: String, Codable, CaseIterable, Identifiable {
     case object
     case space
+    case night
 
     var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .object: return "OBJECT"
+        case .space: return "ROOM"
+        case .night: return "NIGHT"
+        }
+    }
 
     var displayName: String {
         switch self {
         case .object: return "Object Scan"
         case .space: return "Room / Space"
+        case .night: return "Night Vision"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .object: return "5mm detail, 360° orbit guide & auto-isolation"
-        case .space: return "15mm detail, wide room coverage & fast mapping"
+        case .object: return "8mm TSDF detail, 2K UV atlas & 360° guide"
+        case .space: return "15mm TSDF mapping, adaptive walls & full coverage"
+        case .night: return "Camera-off LiDAR night vision & dark 3D scan"
         }
     }
 
     var voxelSizeMeters: Float {
         switch self {
-        case .object: return 0.005
-        case .space: return 0.015
+        case .object: return 0.008
+        case .space: return 0.016
+        case .night: return 0.014
         }
     }
 
     var maxDepthMeters: Float {
         switch self {
-        case .object: return 2.8
-        case .space: return 4.8
+        case .object: return 2.6
+        case .space: return 4.6
+        case .night: return 4.6
         }
     }
 
     var optimalDistanceRange: ClosedRange<Float> {
         switch self {
         case .object: return 0.35...1.60
-        case .space: return 0.50...3.20
+        case .space: return 0.50...3.40
+        case .night: return 0.40...3.80
         }
     }
+}
+
+enum NightPalette: String, CaseIterable, Identifiable {
+    case phosphor = "Phosphor"
+    case sonar = "Sonar"
+    case thermal = "Thermal"
+
+    var id: String { rawValue }
+
+    var shaderIndex: Float {
+        switch self {
+        case .phosphor: return 0
+        case .sonar: return 1
+        case .thermal: return 2
+        }
+    }
+}
+
+enum NightSubMode: String, CaseIterable, Identifiable {
+    case liveVision = "Live Vision"
+    case darkScan = "Dark 3D"
+
+    var id: String { rawValue }
 }
 
 /// Mirrors ARMeshClassification raw values plus synthetic healedPatch class.
@@ -88,6 +125,8 @@ struct ScanMetadata: Codable, Identifiable, Equatable {
     var hasHealedCuts: Bool
     var healPassCount: Int
     var hasWorldMap: Bool
+    var hasTextureAtlas: Bool?
+    var isDarkScan: Bool?
 
     var dimensionsMeters: SIMD3<Float> {
         SIMD3<Float>(
@@ -115,6 +154,9 @@ struct KeyframeRecord: Codable, Identifiable {
     let imageHeight: Int
     let sharpnessScore: Float
     let cameraPosition: [Float]
+    var depthFilename: String?
+    var depthWidth: Int?
+    var depthHeight: Int?
 
     var simdTransform: simd_float4x4 {
         guard transformMatrix.count == 16 else { return matrix_identity_float4x4 }
@@ -183,16 +225,25 @@ enum SpeedCoachingStatus: String, Equatable {
 }
 
 enum LiveOverlayMode: String, CaseIterable, Identifiable {
-    case coverageOverlay = "Coverage"
-    case pointCloud = "Points"
-    case minimal = "Clean"
+    case unscannedMask = "Guide"
+    case wireframe = "Mesh"
+    case clean = "Clean"
 
     var id: String { rawValue }
+
+    var shaderIndex: Float {
+        switch self {
+        case .unscannedMask: return 0
+        case .wireframe: return 1
+        case .clean: return 2
+        }
+    }
 }
 
 struct ScanCoachingState: Equatable {
-    var trackingMessage: String = "Point your iPhone at what you want to scan"
+    var trackingMessage: String = "Aim at surface"
     var isTrackingNormal: Bool = false
+    var isTrackingLimited: Bool = false
     var distanceMeters: Float? = nil
     var distanceStatus: DistanceCoachingStatus = .unknown
     var speedStatus: SpeedCoachingStatus = .good
@@ -201,16 +252,22 @@ struct ScanCoachingState: Equatable {
     /// 3 elevation bands (low, eye-level, high), values 0...1
     var elevationCoverage: [Float] = Array(repeating: 0, count: 3)
     var overallCoverage: Float = 0
+    var coveragePercent: Float = 0
+    var unscannedRatio: Float = 1.0
+    var unscannedDirection: SIMD2<Float> = .zero
     var pointCount: Int = 0
     var meshTriangleCount: Int = 0
+    var voxelCount: Int = 0
+    var voxelResolutionMM: Int = 8
     var keyframeCount: Int = 0
-    var guidanceHint: String = "Tap Record and move slowly around your subject"
+    var guidanceHint: String = "Aim at target · Tap shutter to scan"
 }
 
 enum ScanViewRenderMode: String, CaseIterable, Identifiable {
-    case textured = "Model"
+    case textured = "Textured"
+    case clay = "Clay"
+    case wireframe = "Wire"
     case pointCloud = "Points"
-    case wireframe = "Wireframe"
     case qualityHeatmap = "Quality"
 
     var id: String { rawValue }
@@ -218,7 +275,7 @@ enum ScanViewRenderMode: String, CaseIterable, Identifiable {
 
 enum ExportFormat: String, CaseIterable, Identifiable {
     case usdz = "USDZ (Apple AR)"
-    case obj = "OBJ (Textured)"
+    case obj = "OBJ + Texture"
     case stl = "STL (3D Print)"
     case ply = "PLY (Point Cloud)"
 
@@ -235,9 +292,9 @@ enum ExportFormat: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .usdz: return "Best for iPhone AR Quick Look & sharing"
-        case .obj: return "Compatible with Blender, Maya & 3D apps"
-        case .stl: return "Watertight geometry ready for 3D slicing"
+        case .usdz: return "Embedded 2K texture for iPhone AR Quick Look"
+        case .obj: return "Mesh with UV atlas & MTL for Blender / Maya"
+        case .stl: return "Watertight geometry in mm for 3D slicing"
         case .ply: return "Full RGB colored LiDAR point cloud"
         }
     }

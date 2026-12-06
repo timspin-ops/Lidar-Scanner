@@ -7,7 +7,6 @@ final class GeometryProcessingTests: XCTestCase {
     func testSpatialVoxelGridDeduplicatesAndFiltersOutliers() {
         let grid = SpatialVoxelGrid(voxelSize: 0.01)
 
-        // Insert a dense 10x10 cluster (100 distinct voxels) with repeated observations
         for x in 0..<10 {
             for y in 0..<10 {
                 let pos = SIMD3<Float>(Float(x) * 0.01 + 0.002, Float(y) * 0.01 + 0.002, 0.002)
@@ -15,7 +14,6 @@ final class GeometryProcessingTests: XCTestCase {
                 grid.insert(position: pos + SIMD3<Float>(0.001, 0, 0), color: SIMD3<Float>(0.2, 0.8, 0.9), confidence: 0.9)
             }
         }
-        // Insert an isolated single-observation outlier far away
         grid.insert(position: SIMD3<Float>(4.0, 4.0, 4.0), color: SIMD3<Float>(1, 0, 0), confidence: 0.4)
 
         let cloud = grid.extractPointCloud(minObservations: 1, applyOutlierFilter: true)
@@ -34,7 +32,6 @@ final class GeometryProcessingTests: XCTestCase {
             triangles: [SIMD3<UInt32>(0, 1, 2)],
             faceClassifications: [0]
         )
-        // Chunk B shares edge (1,0,0)-(0,1,0) within weld tolerance
         let chunkB = RawMeshChunk(
             vertices: [
                 SIMD3<Float>(1.0004, 0, 0),
@@ -57,28 +54,21 @@ final class GeometryProcessingTests: XCTestCase {
     }
 
     func testMeshHealerClosesOpenBoxCut() {
-        // Build a unit cube missing its bottom face (y = 0) to simulate a floor cut
         let vertices: [SIMD3<Float>] = [
-            SIMD3<Float>(0, 0, 0), // 0
-            SIMD3<Float>(1, 0, 0), // 1
-            SIMD3<Float>(1, 0, 1), // 2
-            SIMD3<Float>(0, 0, 1), // 3
-            SIMD3<Float>(0, 1, 0), // 4
-            SIMD3<Float>(1, 1, 0), // 5
-            SIMD3<Float>(1, 1, 1), // 6
-            SIMD3<Float>(0, 1, 1)  // 7
+            SIMD3<Float>(0, 0, 0),
+            SIMD3<Float>(1, 0, 0),
+            SIMD3<Float>(1, 0, 1),
+            SIMD3<Float>(0, 0, 1),
+            SIMD3<Float>(0, 1, 0),
+            SIMD3<Float>(1, 1, 0),
+            SIMD3<Float>(1, 1, 1),
+            SIMD3<Float>(0, 1, 1)
         ]
-        // 5 faces = 10 triangles (front, right, back, left, top), bottom open (4 boundary edges)
         let tris: [SIMD3<UInt32>] = [
-            // Front (z=1)
             SIMD3<UInt32>(3, 2, 6), SIMD3<UInt32>(3, 6, 7),
-            // Right (x=1)
             SIMD3<UInt32>(2, 1, 5), SIMD3<UInt32>(2, 5, 6),
-            // Back (z=0)
             SIMD3<UInt32>(1, 0, 4), SIMD3<UInt32>(1, 4, 5),
-            // Left (x=0)
             SIMD3<UInt32>(0, 3, 7), SIMD3<UInt32>(0, 7, 4),
-            // Top (y=1)
             SIMD3<UInt32>(7, 6, 5), SIMD3<UInt32>(7, 5, 4)
         ]
 
@@ -100,12 +90,10 @@ final class GeometryProcessingTests: XCTestCase {
     }
 
     func testObjectIsolatorRemovesFloorAndSmallFloatingIslands() {
-        // Object triangles at y = 0.4..0.8 (6 triangles) + floor triangles at y = 0 (30 triangles tagged floor) + stray island (2 triangles)
         var verts: [SIMD3<Float>] = []
         var tris: [SIMD3<UInt32>] = []
         var classes: [UInt8] = []
 
-        // 1. Floor grid at y = 0
         for i in 0..<24 {
             let base = UInt32(verts.count)
             let x = Float(i) * 0.2
@@ -116,7 +104,6 @@ final class GeometryProcessingTests: XCTestCase {
             classes.append(MeshSemanticClass.floor.rawValue)
         }
 
-        // 2. Main object cluster at y = 0.5
         let objBase = UInt32(verts.count)
         verts.append(contentsOf: [
             SIMD3<Float>(0, 0.4, 0),
@@ -137,7 +124,6 @@ final class GeometryProcessingTests: XCTestCase {
             classes.append(MeshSemanticClass.none.rawValue)
         }
 
-        // 3. Tiny detached floating noise island
         let noiseBase = UInt32(verts.count)
         verts.append(contentsOf: [
             SIMD3<Float>(5, 1, 5),
@@ -198,5 +184,141 @@ final class GeometryProcessingTests: XCTestCase {
         let plyText = try String(contentsOf: plyURL, encoding: .utf8)
         XCTAssertTrue(plyText.hasPrefix("ply\nformat ascii 1.0"))
         XCTAssertTrue(plyText.contains("element vertex 1"))
+    }
+
+    func testSparseTSDFVolumeReconstructsWatertightSphere() {
+        let tsdf = SparseTSDFVolume(voxelSize: 0.02, truncationMultiplier: 3.0)
+        let w = 48
+        let h = 48
+        let fx: Float = 45.0
+        let fy: Float = 45.0
+        let intrinsics = simd_float3x3(
+            SIMD3<Float>(fx, 0, 0),
+            SIMD3<Float>(0, fy, 0),
+            SIMD3<Float>(Float(w) / 2.0, Float(h) / 2.0, 1)
+        )
+        let radius: Float = 0.16
+
+        let eyes: [(SIMD3<Float>, SIMD3<Float>)] = [
+            (SIMD3<Float>(0, 0, 0.55), SIMD3<Float>(0, 1, 0)),
+            (SIMD3<Float>(0, 0, -0.55), SIMD3<Float>(0, 1, 0)),
+            (SIMD3<Float>(0.55, 0, 0), SIMD3<Float>(0, 1, 0)),
+            (SIMD3<Float>(-0.55, 0, 0), SIMD3<Float>(0, 1, 0)),
+            (SIMD3<Float>(0, 0.55, 0), SIMD3<Float>(0, 0, -1)),
+            (SIMD3<Float>(0, -0.55, 0), SIMD3<Float>(0, 0, 1))
+        ]
+
+        for (eye, up) in eyes {
+            let fwd = simd_normalize(-eye)
+            let right = simd_normalize(simd_cross(fwd, up))
+            let trueUp = simd_cross(right, fwd)
+            let camToWorld = simd_float4x4(
+                SIMD4<Float>(right.x, right.y, right.z, 0),
+                SIMD4<Float>(trueUp.x, trueUp.y, trueUp.z, 0),
+                SIMD4<Float>(-fwd.x, -fwd.y, -fwd.z, 0),
+                SIMD4<Float>(eye.x, eye.y, eye.z, 1)
+            )
+
+            var depths = [Float](repeating: 0, count: w * h)
+            for dy in 0..<h {
+                for dx in 0..<w {
+                    let xC = (Float(dx) - Float(w) / 2.0) / fx
+                    let yC = -((Float(dy) - Float(h) / 2.0) / fy)
+                    let dirCam = simd_normalize(SIMD3<Float>(xC, yC, -1.0))
+                    let dirWorld4 = camToWorld * SIMD4<Float>(dirCam.x, dirCam.y, dirCam.z, 0)
+                    let dirW = SIMD3<Float>(dirWorld4.x, dirWorld4.y, dirWorld4.z)
+
+                    let b = simd_dot(eye, dirW)
+                    let c = simd_dot(eye, eye) - radius * radius
+                    let disc = b * b - c
+                    if disc >= 0 {
+                        let tHit = -b - sqrt(disc)
+                        if tHit > 0.05 {
+                            depths[dy * w + dx] = tHit * (-dirCam.z)
+                        }
+                    }
+                }
+            }
+
+            // Integrate twice per angle to establish confident TSDF surface weights
+            tsdf.integrateSyntheticDepthMap(depths: depths, width: w, height: h, cameraTransform: camToWorld, intrinsics: intrinsics)
+            tsdf.integrateSyntheticDepthMap(depths: depths, width: w, height: h, cameraTransform: camToWorld, intrinsics: intrinsics)
+        }
+
+        let mesh = tsdf.extractMesh(minWeight: 1.4, applyTaubinSmoothing: false)
+        XCTAssertGreaterThan(mesh.triangles.count, 80, "TSDF Marching Cubes must extract dense sphere surface")
+        XCTAssertEqual(MeshHealer.countBoundaryEdges(triangles: mesh.triangles), 0, "Extracted TSDF sphere should be closed/watertight")
+
+        let avgRadius = mesh.vertices.reduce(Float(0)) { $0 + simd_length($1) } / Float(mesh.vertices.count)
+        XCTAssertEqual(avgRadius, radius, accuracy: 0.025, "Reconstructed sphere radius should match synthetic ground truth")
+
+        let avgOutwardDot = zip(mesh.vertices, mesh.normals).reduce(Float(0)) { acc, pair in
+            acc + simd_dot(simd_normalize(pair.0), pair.1)
+        } / Float(mesh.vertices.count)
+        XCTAssertGreaterThan(avgOutwardDot, 0.85, "Marching Cubes normals must face outward")
+    }
+
+    func testAdaptiveMeshSimplifierPreservesCurvatureDetail() {
+        // Build an 8x8 flat grid + a peaked pyramid spire (non-flat feature)
+        var verts: [SIMD3<Float>] = []
+        var tris: [SIMD3<UInt32>] = []
+        let cols = 7
+        for j in 0..<cols {
+            for i in 0..<cols {
+                let x = Float(i) * 0.1
+                let z = Float(j) * 0.1
+                let isPeak = (i == 3 && j == 3)
+                verts.append(SIMD3<Float>(x, isPeak ? 0.25 : 0.0, z))
+            }
+        }
+        for j in 0..<(cols - 1) {
+            for i in 0..<(cols - 1) {
+                let a = UInt32(j * cols + i)
+                let b = UInt32(j * cols + i + 1)
+                let c = UInt32((j + 1) * cols + i)
+                let d = UInt32((j + 1) * cols + i + 1)
+                tris.append(SIMD3<UInt32>(a, c, b))
+                tris.append(SIMD3<UInt32>(b, c, d))
+            }
+        }
+
+        var mesh = ScanMesh(vertices: verts, triangles: tris)
+        mesh.ensureConsistentAttributes()
+        let simplified = AdaptiveMeshSimplifier.simplify(mesh, targetMaxTriangles: 28, maxGeometricError: 0.02, preserveBoundary: true)
+
+        XCTAssertLessThan(simplified.triangles.count, mesh.triangles.count)
+        XCTAssertGreaterThanOrEqual(simplified.triangles.count, 8)
+        let maxHeight = simplified.vertices.map(\.y).max() ?? 0
+        XCTAssertGreaterThan(maxHeight, 0.20, "High-curvature peak should be preserved over flat plane vertices")
+    }
+
+    func testUVTextureBakerAndV2MeshSerialization() throws {
+        let verts: [SIMD3<Float>] = [
+            SIMD3<Float>(0, 0, 0),
+            SIMD3<Float>(0.5, 0, 0),
+            SIMD3<Float>(0.5, 0.5, 0),
+            SIMD3<Float>(0, 0.5, 0)
+        ]
+        let tris: [SIMD3<UInt32>] = [
+            SIMD3<UInt32>(0, 1, 2),
+            SIMD3<UInt32>(0, 2, 3)
+        ]
+        var mesh = ScanMesh(vertices: verts, triangles: tris)
+        mesh.ensureConsistentAttributes()
+
+        let unwrapped = UVTextureBaker.unwrapPlanarCharts(mesh: mesh, atlasSize: 1024)
+        XCTAssertTrue(unwrapped.hasUVs)
+        for uv in unwrapped.uvs {
+            XCTAssertGreaterThanOrEqual(uv.x, 0.0)
+            XCTAssertLessThanOrEqual(uv.x, 1.0)
+            XCTAssertGreaterThanOrEqual(uv.y, 0.0)
+            XCTAssertLessThanOrEqual(uv.y, 1.0)
+        }
+
+        let data = unwrapped.encodeBinary()
+        let decoded = try ScanMesh.decodeBinary(data)
+        XCTAssertTrue(decoded.hasUVs)
+        XCTAssertEqual(decoded.uvs.count, unwrapped.uvs.count)
+        XCTAssertEqual(decoded.triangles, unwrapped.triangles)
     }
 }

@@ -11,60 +11,63 @@ struct DistanceGaugeView: View {
                 .foregroundStyle(statusColor)
 
             ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.white.opacity(0.14))
-                    .frame(width: 10, height: 110)
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color.white.opacity(0.12))
+                    .frame(width: 6, height: 92)
 
-                // Optimal zone band
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(Color.mint.opacity(0.32))
-                    .frame(width: 10, height: 50)
-                    .offset(y: -30)
+                // Optimal zone tick
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.green.opacity(0.35))
+                    .frame(width: 6, height: 42)
+                    .offset(y: -24)
 
-                Circle()
+                RoundedRectangle(cornerRadius: 2)
                     .fill(statusColor)
-                    .frame(width: 14, height: 14)
-                    .shadow(color: statusColor.opacity(0.7), radius: 5)
+                    .frame(width: 14, height: 4)
                     .offset(y: -indicatorOffset)
             }
-            .frame(height: 110)
+            .frame(height: 92)
 
             Text(statusText)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.8))
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.75))
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
         .padding(.horizontal, 8)
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .background(Color.black.opacity(0.72))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.white.opacity(0.14), lineWidth: 0.5)
+        )
     }
 
     private var distanceLabel: String {
-        guard let d = distanceMeters else { return "-- m" }
+        guard let d = distanceMeters else { return "--.-m" }
         return String(format: "%.2fm", d)
     }
 
     private var statusText: String {
         switch status {
-        case .tooClose: return "BACK UP"
+        case .tooClose: return "BACK"
         case .optimal: return "IDEAL"
-        case .tooFar: return "CLOSER"
+        case .tooFar: return "NEAR"
         case .unknown: return "AIM"
         }
     }
 
     private var statusColor: Color {
         switch status {
-        case .optimal: return Color(red: 0.20, green: 0.94, blue: 0.68)
-        case .tooClose, .tooFar: return Color.orange
-        case .unknown: return Color.white.opacity(0.6)
+        case .optimal: return Color.green
+        case .tooClose, .tooFar: return Color(red: 0.96, green: 0.72, blue: 0.18)
+        case .unknown: return Color.white.opacity(0.55)
         }
     }
 
     private var indicatorOffset: CGFloat {
-        guard let d = distanceMeters else { return 48 }
-        let clamped = min(3.0, max(0.2, d))
-        let normalized = (clamped - 0.2) / 2.8
-        return CGFloat(normalized) * 96.0
+        guard let d = distanceMeters else { return 44 }
+        let clamped = min(3.2, max(0.2, d))
+        let normalized = (clamped - 0.2) / 3.0
+        return CGFloat(normalized) * 84.0
     }
 }

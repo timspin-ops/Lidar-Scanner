@@ -1,6 +1,7 @@
 import Foundation
 import SceneKit
 import simd
+import UIKit
 
 enum ModelExporter {
     enum ExportError: Error {
@@ -12,6 +13,7 @@ enum ModelExporter {
         format: ExportFormat,
         mesh: ScanMesh,
         pointCloud: PointCloudData,
+        textureImage: UIImage? = nil,
         scanName: String,
         directory: URL
     ) throws -> URL {
@@ -21,9 +23,9 @@ enum ModelExporter {
 
         switch format {
         case .usdz:
-            try exportUSDZ(mesh: mesh, to: outURL)
+            try exportUSDZ(mesh: mesh, textureImage: textureImage, to: outURL)
         case .obj:
-            try exportOBJ(mesh: mesh, to: outURL)
+            try exportOBJ(mesh: mesh, textureImage: textureImage, to: outURL)
         case .stl:
             try exportBinarySTL(mesh: mesh, to: outURL)
         case .ply:
@@ -36,10 +38,10 @@ enum ModelExporter {
         return outURL
     }
 
-    static func exportUSDZ(mesh: ScanMesh, to url: URL) throws {
+    static func exportUSDZ(mesh: ScanMesh, textureImage: UIImage? = nil, to url: URL) throws {
         guard !mesh.isEmpty else { throw ExportError.emptyGeometry }
         let scene = SCNScene()
-        let node = MeshTexturer.makeSceneKitNode(mesh: mesh, renderMode: .textured)
+        let node = MeshTexturer.makeSceneKitNode(mesh: mesh, renderMode: .textured, textureImage: textureImage)
         scene.rootNode.addChildNode(node)
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
@@ -48,18 +50,47 @@ enum ModelExporter {
         guard ok else { throw ExportError.failedToWriteUSDZ }
     }
 
-    static func exportOBJ(mesh: ScanMesh, to url: URL) throws {
+    static func exportOBJ(mesh: ScanMesh, textureImage: UIImage? = nil, to url: URL) throws {
         var m = mesh
         m.ensureConsistentAttributes()
         guard !m.isEmpty else { throw ExportError.emptyGeometry }
 
+        let hasAtlas = m.hasUVs && textureImage != nil
         var lines: [String] = ["# LumaScan OBJ Export", "# Vertices: \(m.vertices.count), Faces: \(m.triangles.count)"]
-        lines.reserveCapacity(m.vertices.count * 2 + m.triangles.count + 4)
+        lines.reserveCapacity(m.vertices.count * 3 + m.triangles.count + 6)
+
+        if hasAtlas, let texData = textureImage?.jpegData(compressionQuality: 0.90) {
+            let baseName = url.deletingPathExtension().lastPathComponent
+            let mtlName = "\(baseName).mtl"
+            let texName = "\(baseName)_texture.jpg"
+            let dir = url.deletingLastPathComponent()
+
+            try texData.write(to: dir.appendingPathComponent(texName), options: .atomic)
+            let mtlText = """
+            # LumaScan Material
+            newmtl luma_mat
+            Ka 0.15 0.15 0.15
+            Kd 1.00 1.00 1.00
+            Ks 0.08 0.08 0.08
+            Ns 18.0
+            illum 2
+            map_Kd \(texName)
+            """
+            try mtlText.write(to: dir.appendingPathComponent(mtlName), atomically: true, encoding: .utf8)
+            lines.append("mtllib \(mtlName)")
+            lines.append("usemtl luma_mat")
+        }
 
         for i in 0..<m.vertices.count {
             let v = m.vertices[i]
             let c = m.colors[i]
             lines.append(String(format: "v %.6f %.6f %.6f %.4f %.4f %.4f", v.x, v.y, v.z, c.x, c.y, c.z))
+        }
+        if m.hasUVs {
+            for uv in m.uvs {
+                // OBJ UV origin is bottom-left (v = 1 - imageV)
+                lines.append(String(format: "vt %.6f %.6f", uv.x, 1.0 - uv.y))
+            }
         }
         for n in m.normals {
             lines.append(String(format: "vn %.5f %.5f %.5f", n.x, n.y, n.z))
@@ -68,7 +99,11 @@ enum ModelExporter {
             let a = tri.x + 1
             let b = tri.y + 1
             let c = tri.z + 1
-            lines.append("f \(a)//\(a) \(b)//\(b) \(c)//\(c)")
+            if m.hasUVs {
+                lines.append("f \(a)/\(a)/\(a) \(b)/\(b)/\(b) \(c)/\(c)/\(c)")
+            } else {
+                lines.append("f \(a)//\(a) \(b)//\(b) \(c)//\(c)")
+            }
         }
 
         try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
@@ -89,7 +124,6 @@ enum ModelExporter {
         var triCount = UInt32(mesh.triangles.count).littleEndian
         withUnsafeBytes(of: &triCount) { data.append(contentsOf: $0) }
 
-        // STL uses millimeters by convention for 3D printing slicers; convert meters -> mm
         let scale: Float = 1000.0
         for tri in mesh.triangles {
             let v0 = mesh.vertices[Int(tri.x)] * scale

@@ -7,26 +7,30 @@ struct IsolateAndHealEditorView: View {
 
     let metadata: ScanMetadata
     let pointCloud: PointCloudData
-    let onSaved: (ScanMetadata, ScanMesh) -> Void
+    let onSaved: (ScanMetadata, ScanMesh, UIImage?) -> Void
 
     @State private var baseMesh: ScanMesh
     @State private var previewMesh: ScanMesh
+    @State private var previewTexture: UIImage?
+    @State private var textureJPEGData: Data?
     @State private var options = IsolationOptions()
     @State private var autoHealCuts = true
     @State private var isProcessing = false
-    @State private var statusMessage = "Tap Smart Clean to isolate your object & patch cuts"
+    @State private var statusMessage = "Tap Clean Subject to remove background & heal cuts"
 
     init(
         metadata: ScanMetadata,
         currentMesh: ScanMesh,
         pointCloud: PointCloudData,
-        onSaved: @escaping (ScanMetadata, ScanMesh) -> Void
+        textureImage: UIImage?,
+        onSaved: @escaping (ScanMetadata, ScanMesh, UIImage?) -> Void
     ) {
         self.metadata = metadata
         self.pointCloud = pointCloud
         self.onSaved = onSaved
         _baseMesh = State(initialValue: currentMesh)
         _previewMesh = State(initialValue: currentMesh)
+        _previewTexture = State(initialValue: textureImage)
     }
 
     var body: some View {
@@ -36,17 +40,19 @@ struct IsolateAndHealEditorView: View {
                     SceneKitModelView(
                         mesh: previewMesh,
                         pointCloud: pointCloud,
-                        renderMode: .textured
+                        renderMode: .textured,
+                        textureImage: previewTexture
                     )
                     .frame(height: 290)
 
                     Text(statusMessage)
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(.ultraThinMaterial)
+                        .background(Color.black.opacity(0.75))
                         .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.5))
                         .padding(12)
                 }
 
@@ -56,21 +62,15 @@ struct IsolateAndHealEditorView: View {
                             applyIsolationAndHealing()
                         } label: {
                             HStack {
-                                Image(systemName: "wand.and.stars")
-                                Text(isProcessing ? "Cleaning & Healing…" : "Smart Auto-Isolate & Heal Cuts")
+                                Image(systemName: "scissors")
+                                Text(isProcessing ? "Isolating & Re-Texturing…" : "Clean Subject & Heal Cuts")
                                     .fontWeight(.semibold)
                             }
                             .frame(maxWidth: .infinity)
                             .foregroundStyle(.black)
                             .padding(.vertical, 6)
                         }
-                        .listRowBackground(
-                            LinearGradient(
-                                colors: [Color.cyan, Color.mint],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
+                        .listRowBackground(Color.white)
                         .disabled(isProcessing)
                     }
 
@@ -97,13 +97,15 @@ struct IsolateAndHealEditorView: View {
                             if let raw = try? store.restoreOriginalMesh(for: metadata.id) {
                                 baseMesh = raw
                                 previewMesh = raw
-                                statusMessage = "Restored original unedited scan"
+                                previewTexture = store.loadTextureImage(for: metadata.id)
+                                textureJPEGData = nil
+                                statusMessage = "Restored original scan"
                             }
                         }
                     }
                 }
             }
-            .navigationTitle("Isolate & Heal Cuts")
+            .navigationTitle("Isolate & Heal")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -124,7 +126,11 @@ struct IsolateAndHealEditorView: View {
         let opts = options
         let heal = autoHealCuts
         let anchor = metadata.targetAnchorPosition
+        let cloud = pointCloud
+        let isDark = metadata.isDarkScan ?? false
+
         let keyframes = store.loadKeyframes(for: metadata.id)
+        let depthMaps = store.loadKeyframeDepths(for: metadata.id, keyframes: keyframes)
         var images: [UUID: CGImage] = [:]
         for kf in keyframes {
             if let ui = store.loadKeyframeImage(scanID: metadata.id, filename: kf.imageFilename),
@@ -149,9 +155,21 @@ struct IsolateAndHealEditorView: View {
                 healReport = healed.report
             }
 
+            let baked = UVTextureBaker.unwrapAndBake(
+                mesh: finalMesh,
+                keyframes: keyframes,
+                imagesByID: images,
+                depthMapsByID: depthMaps,
+                fallbackCloud: cloud,
+                atlasSize: 2048,
+                isDarkScan: isDark
+            )
+
             await MainActor.run {
-                if !finalMesh.isEmpty {
-                    previewMesh = finalMesh
+                if !baked.mesh.isEmpty {
+                    previewMesh = baked.mesh
+                    textureJPEGData = baked.textureJPEG
+                    previewTexture = baked.textureJPEG.flatMap { UIImage(data: $0) }
                     statusMessage = "Removed \(iso.removedTriangleCount) bg tris · Healed \(healReport.holesFilled) cuts"
                 } else {
                     statusMessage = "Cut settings were too aggressive — adjust toggles"
@@ -162,15 +180,16 @@ struct IsolateAndHealEditorView: View {
     }
 
     private func saveResult() {
-        let thumb = MeshTexturer.renderThumbnail(mesh: previewMesh)
+        let thumb = MeshTexturer.renderThumbnail(mesh: previewMesh, textureImage: previewTexture)
         if let updatedMeta = try? store.updateMesh(
             for: metadata.id,
             mesh: previewMesh,
             isIsolated: true,
             hasHealedCuts: autoHealCuts,
+            textureData: textureJPEGData,
             thumbnailData: thumb
         ) {
-            onSaved(updatedMeta, previewMesh)
+            onSaved(updatedMeta, previewMesh, previewTexture)
         }
         dismiss()
     }

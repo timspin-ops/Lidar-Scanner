@@ -2,32 +2,34 @@ import SwiftUI
 
 struct ScanLibraryView: View {
     @EnvironmentObject private var store: ScanStore
+    @AppStorage("luma.lastScanMode") private var lastScanModeRaw: String = ScanMode.object.rawValue
+
     let onStartScan: (ScanMode) -> Void
     let onOpenScan: (ScanMetadata) -> Void
 
-    @State private var showModePicker = false
     @State private var renameTarget: ScanMetadata?
     @State private var renameText = ""
     @State private var showNoLiDARAlert = false
 
     private let columns = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
     ]
+
+    private var preferredMode: ScanMode {
+        ScanMode(rawValue: lastScanModeRaw) ?? .object
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Color(red: 0.043, green: 0.059, blue: 0.090)
-                .ignoresSafeArea()
+            Color.black.ignoresSafeArea()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    headerCard
-
+                VStack(alignment: .leading, spacing: 18) {
                     if store.scans.isEmpty {
                         emptyStateView
                     } else {
-                        LazyVGrid(columns: columns, spacing: 14) {
+                        LazyVGrid(columns: columns, spacing: 12) {
                             ForEach(store.scans) { scan in
                                 ScanCardView(
                                     metadata: scan,
@@ -51,24 +53,23 @@ struct ScanLibraryView: View {
                         }
                     }
 
-                    Spacer(minLength: 96)
+                    Spacer(minLength: 108)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
             }
 
-            newScanButton
-                .padding(.bottom, 22)
+            bottomCaptureDock
+                .padding(.bottom, 18)
         }
         .navigationTitle("LumaScan")
         .navigationBarTitleDisplayMode(.large)
-        .confirmationDialog("Choose Scan Mode", isPresented: $showModePicker, titleVisibility: .visible) {
-            ForEach(ScanMode.allCases) { mode in
-                Button("\(mode.displayName) — \(mode.subtitle)") {
-                    launchIfSupported(mode)
-                }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Text("\(store.scans.count) \(store.scans.count == 1 ? "SCAN" : "SCANS")")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.5))
             }
-            Button("Cancel", role: .cancel) {}
         }
         .alert("Rename Scan", isPresented: Binding(
             get: { renameTarget != nil },
@@ -86,121 +87,73 @@ struct ScanLibraryView: View {
         .alert("LiDAR Scanner Required", isPresented: $showNoLiDARAlert) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Live 3D LiDAR scanning requires an iPhone Pro or iPad Pro with a LiDAR Scanner. You can still view and inspect saved scans on this device.")
+            Text("Live 3D LiDAR capture requires an iPhone Pro or iPad Pro with a LiDAR Scanner.")
         }
-    }
-
-    private var headerCard: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.cyan.opacity(0.32), Color.mint.opacity(0.22)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 50, height: 50)
-                Image(systemName: "cube.transparent")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.cyan)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Free Unlimited LiDAR Studio")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                Text("Point cloud, 3D mesh, object isolation & cut-healing — 100% on-device.")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.68))
-            }
-            Spacer()
-        }
-        .padding(14)
-        .background(Color.white.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18)
-                .stroke(Color.white.opacity(0.08), lineWidth: 1)
-        )
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             Image(systemName: "viewfinder")
-                .font(.system(size: 48, weight: .light))
-                .foregroundStyle(.cyan.opacity(0.85))
-                .padding(.top, 36)
+                .font(.system(size: 38, weight: .ultraLight))
+                .foregroundStyle(.white.opacity(0.6))
+                .padding(.top, 64)
 
-            Text("No 3D Scans Yet")
+            Text("No Scans Yet")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(.white)
 
-            Text("Tap New Scan below to capture an object or a room. Guided overlays show exactly which angles still need detail.")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.65))
+            Text("Tap Scan below to open the live LiDAR viewfinder.\nSwitch between Object, Room, or Camera-Off Night Vision right inside the scanner.")
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.5))
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-
-            HStack(spacing: 12) {
-                quickModeButton(mode: .object, icon: "cube.fill")
-                quickModeButton(mode: .space, icon: "house.fill")
-            }
-            .padding(.top, 8)
+                .padding(.horizontal, 28)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .background(Color.white.opacity(0.03))
-        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .padding(.vertical, 36)
     }
 
-    private func quickModeButton(mode: ScanMode, icon: String) -> some View {
-        Button {
-            launchIfSupported(mode)
-        } label: {
-            VStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.title3)
-                    .foregroundStyle(.cyan)
-                Text(mode.displayName)
-                    .font(.caption.weight(.semibold))
+    private var bottomCaptureDock: some View {
+        HStack(spacing: 14) {
+            // Direct 1-tap launch into live viewfinder (zero confirmation dialogs!)
+            Button {
+                launch(mode: preferredMode)
+            } label: {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(Color(red: 0.96, green: 0.72, blue: 0.18))
+                        .frame(width: 10, height: 10)
+                    Text("Scan")
+                        .font(.system(size: 16, weight: .semibold))
+                }
+                .foregroundStyle(.black)
+                .padding(.horizontal, 26)
+                .frame(height: 52)
+                .background(Color.white)
+                .clipShape(Capsule())
+            }
+
+            // Quick 1-tap Night Vision shortcut
+            Button {
+                launch(mode: .night)
+            } label: {
+                Image(systemName: "moon.fill")
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
+                    .frame(width: 52, height: 52)
+                    .background(Color(red: 0.09, green: 0.09, blue: 0.10))
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle()
+                            .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
+                    )
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .background(Color.white.opacity(0.07))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .accessibilityLabel("Night Vision LiDAR")
         }
+        .shadow(color: .black.opacity(0.65), radius: 18, y: 8)
     }
 
-    private var newScanButton: some View {
-        Button {
-            showModePicker = true
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "camera.metering.center.weighted")
-                    .font(.system(size: 18, weight: .bold))
-                Text("New LiDAR Scan")
-                    .font(.headline)
-            }
-            .foregroundStyle(Color(red: 0.03, green: 0.06, blue: 0.10))
-            .padding(.horizontal, 28)
-            .padding(.vertical, 16)
-            .background(
-                LinearGradient(
-                    colors: [Color(red: 0.15, green: 0.87, blue: 0.96), Color(red: 0.25, green: 0.94, blue: 0.75)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-            )
-            .clipShape(Capsule())
-            .shadow(color: Color.cyan.opacity(0.40), radius: 16, y: 6)
-        }
-    }
-
-    private func launchIfSupported(_ mode: ScanMode) {
-        if LiDARScanManager.isLiDARAvailable {
+    private func launch(mode: ScanMode) {
+        if LiDARScanManager.isLiDARAvailable || mode == .night {
             onStartScan(mode)
         } else {
             showNoLiDARAlert = true
@@ -213,36 +166,36 @@ private struct ScanCardView: View {
     let thumbnail: UIImage?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .topTrailing) {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .topLeading) {
                 if let thumbnail {
                     Image(uiImage: thumbnail)
                         .resizable()
                         .scaledToFill()
-                        .frame(height: 146)
+                        .frame(height: 175)
                         .clipped()
                 } else {
                     Rectangle()
-                        .fill(Color.white.opacity(0.06))
-                        .frame(height: 146)
+                        .fill(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .frame(height: 175)
                         .overlay {
-                            Image(systemName: "cube.transparent")
-                                .font(.largeTitle)
-                                .foregroundStyle(.cyan.opacity(0.6))
+                            Image(systemName: "cube")
+                                .font(.title2)
+                                .foregroundStyle(.white.opacity(0.35))
                         }
                 }
 
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
+                    tagPill(metadata.mode.shortLabel)
                     if metadata.isIsolated {
-                        badgePill(text: "Isolated", color: .mint)
+                        tagPill("CLEANED")
                     }
                     if metadata.healPassCount > 0 {
-                        badgePill(text: "Healed ×\(metadata.healPassCount)", color: .cyan)
+                        tagPill("+\(metadata.healPassCount)")
                     }
                 }
                 .padding(8)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 14))
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(metadata.name)
@@ -250,33 +203,33 @@ private struct ScanCardView: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
-                Text("\(metadata.triangleCount / 1000)k tris · \(metadata.pointCount / 1000)k pts")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.62))
-
-                Text(metadata.createdAt.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.45))
+                Text("\(metadata.triangleCount / 1000)k tris · \(metadata.formattedDimensions)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 6)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
         }
-        .padding(8)
-        .background(Color.white.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .background(Color(red: 0.075, green: 0.075, blue: 0.085))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(
-            RoundedRectangle(cornerRadius: 18)
-                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(Color.white.opacity(0.10), lineWidth: 0.5)
         )
     }
 
-    private func badgePill(text: String, color: Color) -> some View {
+    private func tagPill(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(.black)
-            .padding(.horizontal, 7)
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.9))
+            .padding(.horizontal, 6)
             .padding(.vertical, 3)
-            .background(color)
-            .clipShape(Capsule())
+            .background(Color.black.opacity(0.70))
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(Color.white.opacity(0.15), lineWidth: 0.5)
+            )
     }
 }

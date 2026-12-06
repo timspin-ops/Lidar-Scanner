@@ -4,19 +4,21 @@ using namespace metal;
 // All structs shared with Swift strictly use float4 / float4x4 for identical 16-byte alignment.
 
 struct CameraUniforms {
-    float4 uvRow0; // (a, c, tx, 0)
-    float4 uvRow1; // (b, d, ty, 0)
+    float4 uvRow0;    // (a, c, tx, 0)
+    float4 uvRow1;    // (b, d, ty, 0)
+    float4 modeFlags; // x: overlayMode (0=unscannedMask, 1=mesh, 2=clean), y: cameraOff (0/1), z: nightPalette (0/1/2), w: elapsed
 };
 
 struct SceneUniforms {
     float4x4 viewProjection;
-    float4 cameraPosAndTime; // xyz = camera world pos, w = elapsed seconds
+    float4 cameraPosAndTime;    // xyz = camera world pos, w = elapsed seconds
     float4 haloCenterAndRadius; // xyz = target/heal center, w = radius (<= 0 disables)
-    float4 haloColorAndMode; // rgb = color, w = mode (0 = object reticle, 1 = heal sphere)
+    float4 haloColorAndMode;    // rgb = color, w = mode (0 = object reticle, 1 = heal sphere)
 };
 
 struct CameraVertexOut {
     float4 position [[position]];
+    float2 viewUV;
     float2 texCoord;
 };
 
@@ -56,11 +58,40 @@ struct SimpleLineVertexOut {
     float4 color;
 };
 
-// MARK: - Camera Feed Background Pass
+// MARK: - Helpers
+
+inline float3 paletteColor(float intensity, float paletteIndex) {
+    if (paletteIndex < 0.5) {
+        // Phosphor Night Vision (deep emerald -> bright lime-phosphor)
+        float3 darkP = float3(0.01, 0.08, 0.03);
+        float3 midP  = float3(0.08, 0.65, 0.25);
+        float3 hiP   = float3(0.55, 1.00, 0.68);
+        return intensity < 0.5
+            ? mix(darkP, midP, intensity * 2.0)
+            : mix(midP, hiP, (intensity - 0.5) * 2.0);
+    } else if (paletteIndex < 1.5) {
+        // Ice Sonar (deep navy -> electric cyan -> white)
+        float3 darkS = float3(0.01, 0.04, 0.10);
+        float3 midS  = float3(0.08, 0.52, 0.92);
+        float3 hiS   = float3(0.82, 0.96, 1.00);
+        return intensity < 0.5
+            ? mix(darkS, midS, intensity * 2.0)
+            : mix(midS, hiS, (intensity - 0.5) * 2.0);
+    } else {
+        // Thermal Amber/Magenta -> White-Hot
+        float3 darkT = float3(0.06, 0.02, 0.14);
+        float3 midT  = float3(0.88, 0.30, 0.12);
+        float3 hiT   = float3(1.00, 0.92, 0.45);
+        return intensity < 0.5
+            ? mix(darkT, midT, intensity * 2.0)
+            : mix(midT, hiT, (intensity - 0.5) * 2.0);
+    }
+}
+
+// MARK: - Camera / Night-Vision / Unscanned-Overlay Composite Pass
 
 vertex CameraVertexOut cameraBackgroundVertex(uint vid [[vertex_id]],
                                               constant CameraUniforms& u [[buffer(0)]]) {
-    // Fullscreen triangle strip: (-1,-1), (1,-1), (-1,1), (1,1)
     const float2 positions[4] = {
         float2(-1.0, -1.0),
         float2( 1.0, -1.0),
@@ -82,25 +113,107 @@ vertex CameraVertexOut cameraBackgroundVertex(uint vid [[vertex_id]],
 
     CameraVertexOut out;
     out.position = float4(positions[vid], 0.0, 1.0);
+    out.viewUV = uv;
     out.texCoord = mappedUV;
     return out;
 }
 
-fragment float4 cameraBackgroundFragment(CameraVertexOut in [[stage_in]],
-                                         texture2d<float, access::sample> capturedImageTextureY [[texture(0)]],
-                                         texture2d<float, access::sample> capturedImageTextureCbCr [[texture(1)]]) {
+fragment float4 scannerCompositeFragment(CameraVertexOut in [[stage_in]],
+                                         constant CameraUniforms& u [[buffer(0)]],
+                                         texture2d<float, access::sample> texY [[texture(0)]],
+                                         texture2d<float, access::sample> texCbCr [[texture(1)]],
+                                         texture2d<float, access::sample> coverageTex [[texture(2)]],
+                                         texture2d<float, access::sample> depthTex [[texture(3)]]) {
     constexpr sampler s(address::clamp_to_edge, filter::linear);
-    float y = capturedImageTextureY.sample(s, in.texCoord).r;
-    float2 cbcr = capturedImageTextureCbCr.sample(s, in.texCoord).rg;
 
+    float overlayMode = u.modeFlags.x;
+    float cameraOff = u.modeFlags.y;
+    float nightPalette = u.modeFlags.z;
+    float elapsed = u.modeFlags.w;
+
+    float d = depthTex.sample(s, in.texCoord).r;
+
+    // Camera-Off Dark Mode / Night Vision Path (zero RGB feed drawn)
+    if (cameraOff > 0.5) {
+        if (!isfinite(d) || d <= 0.10 || d > 5.5) {
+            // Subtle tactical radar sweep on pitch-black OLED when out of LiDAR range
+            float2 centered = in.viewUV - float2(0.5);
+            float ring = smoothstep(0.004, 0.0, abs(length(centered) - fract(elapsed * 0.25) * 0.65));
+            return float4(paletteColor(0.18, nightPalette) * ring * 0.45, 1.0);
+        }
+
+        // Compute screen-space Sobel depth gradient for crisp 3D structural edges & relief
+        float2 texel = float2(1.0 / max(64.0, float(depthTex.get_width())),
+                              1.0 / max(64.0, float(depthTex.get_height())));
+        float dL = depthTex.sample(s, in.texCoord - float2(texel.x, 0.0)).r;
+        float dR = depthTex.sample(s, in.texCoord + float2(texel.x, 0.0)).r;
+        float dU = depthTex.sample(s, in.texCoord - float2(0.0, texel.y)).r;
+        float dD = depthTex.sample(s, in.texCoord + float2(0.0, texel.y)).r;
+
+        float gradX = (dR - dL) / max(0.25, d);
+        float gradY = (dD - dU) / max(0.25, d);
+        float3 pseudoNormal = normalize(float3(-gradX * 14.0, -gradY * 14.0, 1.0));
+        float3 lightDir = normalize(float3(0.35, 0.55, 0.75));
+        float diffuse = clamp(dot(pseudoNormal, lightDir) * 0.65 + 0.35, 0.12, 1.0);
+
+        float edgeStrength = clamp((abs(dR - dL) + abs(dD - dU)) * 3.8, 0.0, 1.0);
+        float distGlow = pow(clamp(1.0 - (d / 4.8), 0.08, 1.0), 1.35);
+
+        // Contour rings every 0.5m make room depth effortless to read in total darkness
+        float contour = smoothstep(0.05, 0.0, abs(fract(d * 2.0) - 0.5)) * 0.22;
+
+        float intensity = clamp(distGlow * diffuse + edgeStrength * 0.55 + contour, 0.0, 1.0);
+        float3 col = paletteColor(intensity, nightPalette);
+
+        // In Dark 3D Scan mode (when ARSession provides coverageTex), subtly brighten already-captured spots
+        float cov = coverageTex.sample(s, in.texCoord).r;
+        if (cov > 0.25) {
+            col = mix(col, float3(0.95, 0.98, 1.0), smoothstep(0.25, 0.85, cov) * 0.20);
+        }
+        return float4(col, 1.0);
+    }
+
+    // Standard Camera Feed YCbCr -> RGB
+    float y = texY.sample(s, in.texCoord).r;
+    float2 cbcr = texCbCr.sample(s, in.texCoord).rg;
     const float4x4 ycbcrToRGB = float4x4(
         float4(+1.0000, +1.0000, +1.0000, +0.0000),
         float4(+0.0000, -0.3441, +1.7720, +0.0000),
         float4(+1.4020, -0.7141, +0.0000, +0.0000),
         float4(-0.7010, +0.5291, -0.8860, +1.0000)
     );
-    float4 ycbcr = float4(y, cbcr.x, cbcr.y, 1.0);
-    return float4((ycbcrToRGB * ycbcr).rgb, 1.0);
+    float3 rgb = (ycbcrToRGB * float4(y, cbcr.x, cbcr.y, 1.0)).rgb;
+
+    // Live "Erase the Unscanned" Blueprint Mask overlaid directly on the photo scene
+    if (overlayMode < 0.5 && isfinite(d) && d > 0.16 && d < 5.0) {
+        float cov = coverageTex.sample(s, in.texCoord).r;
+
+        // Crisp blueprint grid lines in screen space
+        float2 px = in.viewUV * float2(160.0, 340.0);
+        float gridX = smoothstep(0.08, 0.0, abs(fract(px.x) - 0.5));
+        float gridY = smoothstep(0.08, 0.0, abs(fract(px.y) - 0.5));
+        float diag = smoothstep(0.07, 0.0, abs(fract((px.x + px.y) * 0.35) - 0.5)) * 0.45;
+        float pattern = clamp(max(gridX, gridY) * 0.55 + diag, 0.0, 1.0);
+
+        if (cov < 0.22) {
+            // UNSCANNED AREA: Bold cobalt blueprint veil + crisp grid
+            float3 blueBase = float3(0.09, 0.36, 0.96);
+            float3 blueGrid = float3(0.45, 0.78, 1.00);
+            float3 tint = mix(blueBase, blueGrid, pattern);
+            float pulse = 0.44 + 0.05 * sin(elapsed * 2.6 + d * 2.0);
+            rgb = mix(rgb, tint, pulse);
+        } else if (cov < 0.72) {
+            // PARTIALLY SCANNED: Thin amber-cyan frontier fading out as quality builds
+            float t = (cov - 0.22) / 0.50;
+            float frontierEdge = 1.0 - abs(t - 0.5) * 2.0;
+            float3 amberHint = mix(float3(0.98, 0.68, 0.16), float3(0.32, 0.88, 0.96), t);
+            float alpha = mix(0.30, 0.06, t) + frontierEdge * 0.08 * pattern;
+            rgb = mix(rgb, amberHint, clamp(alpha, 0.04, 0.38));
+        }
+        // cov >= 0.72: Completely clear real-world image!
+    }
+
+    return float4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 
 // MARK: - Live Point Cloud Pass
@@ -113,7 +226,7 @@ vertex PointVertexOut pointCloudVertex(const device PointVertexIn* vertices [[bu
     float4 clip = scene.viewProjection * world;
 
     float dist = max(0.25, distance(scene.cameraPosAndTime.xyz, v.positionAndConfidence.xyz));
-    float size = clamp(v.colorAndSize.w * (1.8 / dist), 3.0, 11.0);
+    float size = clamp(v.colorAndSize.w * (1.8 / dist), 3.0, 10.0);
 
     PointVertexOut out;
     out.position = clip;
@@ -129,12 +242,12 @@ fragment float4 pointCloudFragment(PointVertexOut in [[stage_in]],
     if (d > 0.5) {
         discard_fragment();
     }
-    float softEdge = smoothstep(0.5, 0.25, d);
-    float3 tint = mix(float3(1.0, 0.45, 0.25), in.color.rgb, clamp(in.confidence * 1.15, 0.2, 1.0));
+    float softEdge = smoothstep(0.5, 0.22, d);
+    float3 tint = mix(float3(1.0, 0.45, 0.25), in.color.rgb, clamp(in.confidence * 1.15, 0.25, 1.0));
     return float4(tint, 0.88 * softEdge);
 }
 
-// MARK: - Live Mesh Coverage & Quality Overlay Pass
+// MARK: - Live Mesh Wireframe & Quality Overlay Pass
 
 vertex MeshOverlayVertexOut meshOverlayVertex(const device MeshOverlayVertexIn* vertices [[buffer(0)]],
                                               constant SceneUniforms& scene [[buffer(1)]],
@@ -158,20 +271,14 @@ vertex MeshOverlayVertexOut meshOverlayVertex(const device MeshOverlayVertexIn* 
 
 fragment float4 meshOverlayFragment(MeshOverlayVertexOut in [[stage_in]],
                                     constant SceneUniforms& scene [[buffer(1)]]) {
-    // Edge wireframe highlight using barycentric coordinates
     float minBary = min(in.barycentric.x, min(in.barycentric.y, in.barycentric.z));
-    float wire = 1.0 - smoothstep(0.0, 0.045, minBary);
+    float wire = 1.0 - smoothstep(0.0, 0.065, minBary);
 
-    // Color ramp by coverage confidence: coral/amber (needs more frames) -> emerald/cyan (solid)
     float c = clamp(in.confidence, 0.0, 1.0);
-    float3 lowColor = float3(0.98, 0.42, 0.24);
-    float3 midColor = float3(0.96, 0.78, 0.22);
-    float3 highColor = float3(0.13, 0.86, 0.78);
-    float3 fillColor = c < 0.5
-        ? mix(lowColor, midColor, c * 2.0)
-        : mix(midColor, highColor, (c - 0.5) * 2.0);
+    float3 lowColor = float3(0.98, 0.55, 0.18);
+    float3 highColor = float3(0.24, 0.90, 0.65);
+    float3 fillColor = mix(lowColor, highColor, c);
 
-    // Subtle scanline pulse inside heal sphere or target reticle
     float haloBoost = 0.0;
     if (scene.haloCenterAndRadius.w > 0.01) {
         float distToHalo = distance(in.worldPos, scene.haloCenterAndRadius.xyz);
@@ -185,8 +292,9 @@ fragment float4 meshOverlayFragment(MeshOverlayVertexOut in [[stage_in]],
     float3 viewDir = normalize(scene.cameraPosAndTime.xyz - in.worldPos);
     float fresnel = pow(1.0 - abs(dot(viewDir, in.normal)), 2.0);
 
-    float alpha = clamp(0.14 + wire * 0.34 + fresnel * 0.14 + haloBoost, 0.08, 0.70);
-    float3 finalRGB = mix(fillColor, float3(0.92, 0.99, 1.0), wire * 0.55);
+    // High-contrast crisp wireframe so geometry is unmistakable in Mesh view
+    float alpha = clamp(0.16 + wire * 0.68 + fresnel * 0.16 + haloBoost, 0.16, 0.88);
+    float3 finalRGB = mix(fillColor, float3(0.96, 0.98, 1.0), wire * 0.72);
     return float4(finalRGB, alpha);
 }
 

@@ -46,6 +46,7 @@ targets:
           MTL_ENABLE_DEBUG_INFO: INCLUDE_SOURCE
     dependencies:
       - sdk: ARKit.framework
+      - sdk: AVFoundation.framework
       - sdk: RealityKit.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework

@@ -18,16 +18,28 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
     private var depthStencilDisabled: MTLDepthStencilState?
     private var depthStencilReadWrite: MTLDepthStencilState?
 
+    // Pre-allocated fallback 1x1 black/empty textures so shader bindings are always valid
+    private var fallbackBlackTex: MTLTexture?
+    private var fallbackZeroCoverageTex: MTLTexture?
+    private var fallbackZeroDepthTex: MTLTexture?
+    private var coverageMaskTex: MTLTexture?
+    private var coverageTexSize = (width: 0, height: 0)
+
     private let renderLock = NSLock()
     private var latestFrame: ARFrame?
+    private var latestNightDepthBuffer: CVPixelBuffer?
+    private var isNightStandaloneMode = false
+    private var cameraFeedHidden = false
+    private var nightPalette: NightPalette = .phosphor
+
     private var pointVertices: [(SIMD4<Float>, SIMD4<Float>)] = []
     private var meshVertices: [(SIMD4<Float>, SIMD4<Float>)] = []
     private var cameraTrail: [SIMD3<Float>] = []
-    private var overlayMode: LiveOverlayMode = .coverageOverlay
+    private var overlayMode: LiveOverlayMode = .unscannedMask
     private var haloCenter: SIMD3<Float>? = nil
     private var haloRadius: Float = 0
     private var isHealMode: Bool = false
-    private var viewportSize: CGSize = CGSize(width: 1170, height: 2532)
+    private var viewportSize: CGSize = CGSize(width: 390, height: 844)
     private let startTime = CFAbsoluteTimeGetCurrent()
 
     init?(mtkView: MTKView) {
@@ -46,12 +58,17 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         mtkView.delegate = self
 
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
+        buildFallbackTextures()
         buildPipelines(mtkView: mtkView)
     }
 
     func update(
         frame: ARFrame?,
         overlayMode: LiveOverlayMode,
+        cameraFeedHidden: Bool = false,
+        nightPalette: NightPalette = .phosphor,
+        coverageMaskBytes: [UInt8]? = nil,
+        coverageMaskSize: (Int, Int)? = nil,
         pointVertices: [(SIMD4<Float>, SIMD4<Float>)]? = nil,
         meshVertices: [(SIMD4<Float>, SIMD4<Float>)]? = nil,
         cameraTrail: [SIMD3<Float>]? = nil,
@@ -60,14 +77,35 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         isHealMode: Bool = false
     ) {
         renderLock.lock()
+        isNightStandaloneMode = false
         if let frame { self.latestFrame = frame }
         self.overlayMode = overlayMode
+        self.cameraFeedHidden = cameraFeedHidden
+        self.nightPalette = nightPalette
+        if let bytes = coverageMaskBytes, let size = coverageMaskSize {
+            uploadCoverageMaskLocked(bytes: bytes, width: size.0, height: size.1)
+        }
         if let pointVertices { self.pointVertices = pointVertices }
         if let meshVertices { self.meshVertices = meshVertices }
         if let cameraTrail { self.cameraTrail = cameraTrail }
         self.haloCenter = haloCenter
         self.haloRadius = haloRadius
         self.isHealMode = isHealMode
+        renderLock.unlock()
+    }
+
+    func updateNightDepthFrame(_ depthBuffer: CVPixelBuffer, palette: NightPalette? = nil) {
+        renderLock.lock()
+        isNightStandaloneMode = true
+        latestNightDepthBuffer = depthBuffer
+        if let palette { self.nightPalette = palette }
+        renderLock.unlock()
+    }
+
+    func setNightAppearance(cameraHidden: Bool, palette: NightPalette) {
+        renderLock.lock()
+        self.cameraFeedHidden = cameraHidden
+        self.nightPalette = palette
         renderLock.unlock()
     }
 
@@ -86,8 +124,13 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         }
 
         renderLock.lock()
+        let standaloneNight = isNightStandaloneMode
+        let nightDepth = latestNightDepthBuffer
         let frame = latestFrame
         let mode = overlayMode
+        let camOff = cameraFeedHidden
+        let palette = nightPalette
+        let covTex = coverageMaskTex ?? fallbackZeroCoverageTex
         let pts = pointVertices
         let mesh = meshVertices
         let trail = cameraTrail
@@ -97,8 +140,27 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         let vpSize = view.bounds.size.width > 0 ? view.bounds.size : viewportSize
         renderLock.unlock()
 
-        if let frame {
-            drawCameraBackground(frame: frame, viewportSize: vpSize, encoder: encoder)
+        let elapsed = Float(CFAbsoluteTimeGetCurrent() - startTime)
+
+        if standaloneNight, let nightDepth {
+            drawStandaloneNightVision(
+                depthBuffer: nightDepth,
+                viewportSize: vpSize,
+                palette: palette,
+                elapsed: elapsed,
+                encoder: encoder
+            )
+        } else if let frame {
+            drawARComposite(
+                frame: frame,
+                viewportSize: vpSize,
+                overlayMode: mode,
+                cameraOff: camOff,
+                palette: palette,
+                coverageTex: covTex,
+                elapsed: elapsed,
+                encoder: encoder
+            )
 
             let viewMatrix = frame.camera.viewMatrix(for: .portrait)
             let projMatrix = frame.camera.projectionMatrix(
@@ -113,7 +175,6 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
                 frame.camera.transform.columns.3.y,
                 frame.camera.transform.columns.3.z
             )
-            let elapsed = Float(CFAbsoluteTimeGetCurrent() - startTime)
 
             var sceneUniforms = SceneUniforms(
                 viewProjection: viewProj,
@@ -133,30 +194,32 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
             )
 
             switch mode {
-            case .coverageOverlay:
+            case .unscannedMask:
+                if !pts.isEmpty && !camOff {
+                    drawPoints(vertices: Array(pts.prefix(12_000)), uniforms: &sceneUniforms, encoder: encoder)
+                }
+            case .wireframe:
                 if !mesh.isEmpty {
                     drawMeshOverlay(vertices: mesh, uniforms: &sceneUniforms, encoder: encoder)
                 }
                 if !pts.isEmpty {
-                    drawPoints(vertices: Array(pts.prefix(25_000)), uniforms: &sceneUniforms, encoder: encoder)
+                    drawPoints(vertices: Array(pts.prefix(20_000)), uniforms: &sceneUniforms, encoder: encoder)
                 }
-            case .pointCloud:
-                if !pts.isEmpty {
-                    drawPoints(vertices: pts, uniforms: &sceneUniforms, encoder: encoder)
-                }
-            case .minimal:
+            case .clean:
                 break
             }
 
-            drawTrailAndHalo(
-                trail: trail,
-                haloCenter: hCenter,
-                haloRadius: hRadius,
-                isHealMode: heal,
-                elapsed: elapsed,
-                uniforms: &sceneUniforms,
-                encoder: encoder
-            )
+            if !camOff {
+                drawTrailAndHalo(
+                    trail: trail,
+                    haloCenter: hCenter,
+                    haloRadius: hRadius,
+                    isHealMode: heal,
+                    elapsed: elapsed,
+                    uniforms: &sceneUniforms,
+                    encoder: encoder
+                )
+            }
         }
 
         encoder.endEncoding()
@@ -166,9 +229,14 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
 
     // MARK: - Render Passes
 
-    private func drawCameraBackground(
+    private func drawARComposite(
         frame: ARFrame,
         viewportSize: CGSize,
+        overlayMode: LiveOverlayMode,
+        cameraOff: Bool,
+        palette: NightPalette,
+        coverageTex: MTLTexture?,
+        elapsed: Float,
         encoder: MTLRenderCommandEncoder
     ) {
         guard let cameraPipeline, let textureCache else { return }
@@ -180,18 +248,82 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        var depthMTL: MTLTexture? = fallbackZeroDepthTex
+        if let depthBuf = (frame.smoothedSceneDepth ?? frame.sceneDepth)?.depthMap,
+           let dTex = makeSinglePlaneTexture(from: depthBuf, pixelFormat: .r32Float, cache: textureCache) {
+            depthMTL = CVMetalTextureGetTexture(dTex)
+        }
+
         let displayTransform = frame.displayTransform(for: .portrait, viewportSize: viewportSize)
         let inv = displayTransform.inverted()
         var uniforms = CameraUniforms(
             uvRow0: SIMD4<Float>(Float(inv.a), Float(inv.c), Float(inv.tx), 0),
-            uvRow1: SIMD4<Float>(Float(inv.b), Float(inv.d), Float(inv.ty), 0)
+            uvRow1: SIMD4<Float>(Float(inv.b), Float(inv.d), Float(inv.ty), 0),
+            modeFlags: SIMD4<Float>(
+                overlayMode.shaderIndex,
+                cameraOff ? 1.0 : 0.0,
+                palette.shaderIndex,
+                elapsed
+            )
         )
 
         encoder.setRenderPipelineState(cameraPipeline)
         if let ds = depthStencilDisabled { encoder.setDepthStencilState(ds) }
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 0)
         encoder.setFragmentTexture(CVMetalTextureGetTexture(texY), index: 0)
         encoder.setFragmentTexture(CVMetalTextureGetTexture(texCbCr), index: 1)
+        encoder.setFragmentTexture(coverageTex ?? fallbackZeroCoverageTex, index: 2)
+        encoder.setFragmentTexture(depthMTL, index: 3)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    private func drawStandaloneNightVision(
+        depthBuffer: CVPixelBuffer,
+        viewportSize: CGSize,
+        palette: NightPalette,
+        elapsed: Float,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard let cameraPipeline, let textureCache,
+              let depthCV = makeSinglePlaneTexture(from: depthBuffer, pixelFormat: .r32Float, cache: textureCache) else {
+            return
+        }
+
+        // Aspect-fill portrait crop for landscape-right 4:3 LiDAR depth buffer:
+        // sensorU = viewUV.y, sensorV = 1.0 - viewUV.x (with centered aspect crop)
+        let bufW = Float(max(1, CVPixelBufferGetWidth(depthBuffer)))
+        let bufH = Float(max(1, CVPixelBufferGetHeight(depthBuffer)))
+        let portraitSensorAspect = bufH / bufW // e.g., 240/320 = 0.75
+        let viewAspect = Float(max(0.1, viewportSize.width / max(1.0, viewportSize.height)))
+
+        var scaleU: Float = 1.0
+        var scaleV: Float = 1.0
+        if viewAspect < portraitSensorAspect {
+            // Portrait phone screen is narrower than 3:4 -> crop left/right (which is sensorV)
+            scaleV = viewAspect / portraitSensorAspect
+        } else {
+            scaleU = portraitSensorAspect / viewAspect
+        }
+        let offU = (1.0 - scaleU) * 0.5
+        let offV = (1.0 - scaleV) * 0.5
+
+        // mappedU = scaleU * viewUV.y + offU
+        // mappedV = -scaleV * viewUV.x + (scaleV + offV)
+        var uniforms = CameraUniforms(
+            uvRow0: SIMD4<Float>(0, scaleU, offU, 0),
+            uvRow1: SIMD4<Float>(-scaleV, 0, scaleV + offV, 0),
+            modeFlags: SIMD4<Float>(2.0, 1.0, palette.shaderIndex, elapsed)
+        )
+
+        encoder.setRenderPipelineState(cameraPipeline)
+        if let ds = depthStencilDisabled { encoder.setDepthStencilState(ds) }
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 0)
+        encoder.setFragmentTexture(fallbackBlackTex, index: 0)
+        encoder.setFragmentTexture(fallbackBlackTex, index: 1)
+        encoder.setFragmentTexture(fallbackZeroCoverageTex, index: 2)
+        encoder.setFragmentTexture(CVMetalTextureGetTexture(depthCV), index: 3)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
@@ -249,10 +381,10 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
             lineVerts.reserveCapacity(trail.count)
             let count = Float(trail.count)
             for (idx, pos) in trail.enumerated() {
-                let alpha = 0.15 + 0.65 * (Float(idx) / count)
+                let alpha = 0.15 + 0.55 * (Float(idx) / count)
                 lineVerts.append((
                     SIMD4<Float>(pos.x, pos.y, pos.z, alpha),
-                    SIMD4<Float>(0.20, 0.85, 0.98, 1.0)
+                    SIMD4<Float>(0.95, 0.72, 0.22, 1.0)
                 ))
             }
             let bytes = lineVerts.count * MemoryLayout<(SIMD4<Float>, SIMD4<Float>)>.stride
@@ -264,19 +396,17 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
 
         if let center = haloCenter, haloRadius > 0.01 {
             let segments = 48
-            let pulseRadius = haloRadius * (1.0 + 0.04 * sin(elapsed * 3.5))
+            let pulseRadius = haloRadius * (1.0 + 0.035 * sin(elapsed * 3.5))
             let ringColor = isHealMode
                 ? SIMD4<Float>(0.18, 0.95, 0.65, 1.0)
-                : SIMD4<Float>(0.22, 0.85, 1.0, 1.0)
+                : SIMD4<Float>(0.98, 0.76, 0.24, 0.90)
 
             var ringVerts: [(SIMD4<Float>, SIMD4<Float>)] = []
-            ringVerts.reserveCapacity((segments + 1) * 2)
-
-            // Horizontal equatorial ring
+            ringVerts.reserveCapacity(segments + 1)
             for i in 0...segments {
                 let angle = Float(i) / Float(segments) * (.pi * 2)
                 let p = center + SIMD3<Float>(cos(angle) * pulseRadius, 0, sin(angle) * pulseRadius)
-                ringVerts.append((SIMD4<Float>(p.x, p.y, p.z, 0.90), ringColor))
+                ringVerts.append((SIMD4<Float>(p.x, p.y, p.z, 0.85), ringColor))
             }
             let bytes = ringVerts.count * MemoryLayout<(SIMD4<Float>, SIMD4<Float>)>.stride
             if let buf = device.makeBuffer(bytes: ringVerts, length: bytes, options: .storageModeShared) {
@@ -285,7 +415,6 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
             }
 
             if isHealMode {
-                // Vertical meridian ring to clearly depict the 3D Heal sphere
                 var vRing: [(SIMD4<Float>, SIMD4<Float>)] = []
                 for i in 0...segments {
                     let angle = Float(i) / Float(segments) * (.pi * 2)
@@ -303,6 +432,44 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
 
     // MARK: - Helpers
 
+    private func uploadCoverageMaskLocked(bytes: [UInt8], width: Int, height: Int) {
+        guard width > 0, height > 0, bytes.count == width * height else { return }
+        if coverageMaskTex == nil || coverageTexSize.width != width || coverageTexSize.height != height {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r8Unorm,
+                width: width,
+                height: height,
+                mipmapped: false
+            )
+            desc.usage = [.shaderRead]
+            coverageMaskTex = device.makeTexture(descriptor: desc)
+            coverageTexSize = (width, height)
+        }
+        coverageMaskTex?.replace(
+            region: MTLRegionMake2D(0, 0, width, height),
+            mipmapLevel: 0,
+            withBytes: bytes,
+            bytesPerRow: width
+        )
+    }
+
+    private func buildFallbackTextures() {
+        let zeroDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false)
+        zeroDesc.usage = [.shaderRead]
+        var zeroByte: UInt8 = 0
+        fallbackZeroCoverageTex = device.makeTexture(descriptor: zeroDesc)
+        fallbackZeroCoverageTex?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroByte, bytesPerRow: 1)
+
+        fallbackBlackTex = device.makeTexture(descriptor: zeroDesc)
+        fallbackBlackTex?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroByte, bytesPerRow: 1)
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 1, height: 1, mipmapped: false)
+        depthDesc.usage = [.shaderRead]
+        var zeroFloat: Float = 0
+        fallbackZeroDepthTex = device.makeTexture(descriptor: depthDesc)
+        fallbackZeroDepthTex?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroFloat, bytesPerRow: 4)
+    }
+
     private func makeTexture(
         from pixelBuffer: CVPixelBuffer,
         pixelFormat: MTLPixelFormat,
@@ -313,15 +480,21 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, planeIndex)
         var texture: CVMetalTexture?
         let status = CVMetalTextureCacheCreateTextureFromImage(
-            nil,
-            cache,
-            pixelBuffer,
-            nil,
-            pixelFormat,
-            width,
-            height,
-            planeIndex,
-            &texture
+            nil, cache, pixelBuffer, nil, pixelFormat, width, height, planeIndex, &texture
+        )
+        return status == kCVReturnSuccess ? texture : nil
+    }
+
+    private func makeSinglePlaneTexture(
+        from pixelBuffer: CVPixelBuffer,
+        pixelFormat: MTLPixelFormat,
+        cache: CVMetalTextureCache
+    ) -> CVMetalTexture? {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        var texture: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            nil, cache, pixelBuffer, nil, pixelFormat, width, height, 0, &texture
         )
         return status == kCVReturnSuccess ? texture : nil
     }
@@ -331,7 +504,7 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
 
         let camDesc = MTLRenderPipelineDescriptor()
         camDesc.vertexFunction = library.makeFunction(name: "cameraBackgroundVertex")
-        camDesc.fragmentFunction = library.makeFunction(name: "cameraBackgroundFragment")
+        camDesc.fragmentFunction = library.makeFunction(name: "scannerCompositeFragment")
         camDesc.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
         camDesc.depthAttachmentPixelFormat = mtkView.depthStencilPixelFormat
         cameraPipeline = try? device.makeRenderPipelineState(descriptor: camDesc)
@@ -385,6 +558,7 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
 private struct CameraUniforms {
     var uvRow0: SIMD4<Float>
     var uvRow1: SIMD4<Float>
+    var modeFlags: SIMD4<Float>
 }
 
 private struct SceneUniforms {

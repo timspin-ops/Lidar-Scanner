@@ -64,7 +64,9 @@ final class ScanStore: ObservableObject {
         pointCloud: PointCloudData,
         keyframes: [KeyframeRecord],
         keyframeImages: [UUID: Data],
+        keyframeDepths: [UUID: Data] = [:],
         worldMap: ARWorldMap?,
+        textureData: Data? = nil,
         thumbnailData: Data?
     ) throws {
         let dir = scanDirectory(for: metadata.id)
@@ -85,9 +87,16 @@ final class ScanStore: ObservableObject {
             if let imgData = keyframeImages[kf.id] {
                 try imgData.write(to: kfDir.appendingPathComponent(kf.imageFilename), options: .atomic)
             }
+            if let dFilename = kf.depthFilename, let dData = keyframeDepths[kf.id] {
+                try dData.write(to: kfDir.appendingPathComponent(dFilename), options: .atomic)
+            }
         }
 
         var finalMeta = metadata
+        if let textureData {
+            try textureData.write(to: dir.appendingPathComponent("texture.jpg"), options: .atomic)
+            finalMeta.hasTextureAtlas = true
+        }
         if let worldMap {
             let wmData = try NSKeyedArchiver.archivedData(
                 withRootObject: worldMap,
@@ -116,7 +125,9 @@ final class ScanStore: ObservableObject {
         incrementHealPass: Bool = false,
         additionalKeyframes: [KeyframeRecord] = [],
         additionalKeyframeImages: [UUID: Data] = [:],
+        additionalKeyframeDepths: [UUID: Data] = [:],
         updatedWorldMap: ARWorldMap? = nil,
+        textureData: Data? = nil,
         thumbnailData: Data? = nil
     ) throws -> ScanMetadata {
         let dir = scanDirectory(for: scanID)
@@ -146,7 +157,15 @@ final class ScanStore: ObservableObject {
                 if let img = additionalKeyframeImages[kf.id] {
                     try img.write(to: kfDir.appendingPathComponent(kf.imageFilename), options: .atomic)
                 }
+                if let dFile = kf.depthFilename, let dData = additionalKeyframeDepths[kf.id] {
+                    try dData.write(to: kfDir.appendingPathComponent(dFile), options: .atomic)
+                }
             }
+        }
+
+        if let textureData {
+            try textureData.write(to: dir.appendingPathComponent("texture.jpg"), options: .atomic)
+            meta.hasTextureAtlas = true
         }
 
         if let updatedWorldMap {
@@ -189,6 +208,11 @@ final class ScanStore: ObservableObject {
         return try ScanMesh.decodeBinary(data)
     }
 
+    func loadTextureImage(for scanID: UUID) -> UIImage? {
+        let url = scanDirectory(for: scanID).appendingPathComponent("texture.jpg")
+        return UIImage(contentsOfFile: url.path)
+    }
+
     func loadPointCloud(for scanID: UUID) -> PointCloudData {
         let url = scanDirectory(for: scanID).appendingPathComponent("pointcloud.bin")
         guard let data = try? Data(contentsOf: url),
@@ -212,6 +236,20 @@ final class ScanStore: ObservableObject {
             .appendingPathComponent("keyframes", isDirectory: true)
             .appendingPathComponent(filename)
         return UIImage(contentsOfFile: url.path)
+    }
+
+    func loadKeyframeDepths(for scanID: UUID, keyframes: [KeyframeRecord]) -> [UUID: KeyframeDepthMap] {
+        let kfDir = scanDirectory(for: scanID).appendingPathComponent("keyframes", isDirectory: true)
+        var map: [UUID: KeyframeDepthMap] = [:]
+        for kf in keyframes {
+            guard let filename = kf.depthFilename,
+                  let data = try? Data(contentsOf: kfDir.appendingPathComponent(filename)),
+                  let depth = KeyframeDepthMap.decodeBinary(data) else {
+                continue
+            }
+            map[kf.id] = depth
+        }
+        return map
     }
 
     func loadThumbnail(for scanID: UUID) -> UIImage? {

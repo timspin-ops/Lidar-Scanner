@@ -185,8 +185,8 @@ fragment float4 scannerCompositeFragment(CameraVertexOut in [[stage_in]],
     );
     float3 rgb = (ycbcrToRGB * float4(y, cbcr.x, cbcr.y, 1.0)).rgb;
 
-    // Live "Erase the Unscanned" Blueprint Mask overlaid directly on the photo scene
-    if (overlayMode < 0.5 && isfinite(d) && d > 0.16 && d < 5.0) {
+    // Live Quality Heatmap (0) & Blueprint Mask (1) overlaid directly on the photo scene
+    if (overlayMode < 1.5 && isfinite(d) && d > 0.16 && d < 5.0) {
         float cov = coverageTex.sample(s, in.texCoord).r;
 
         // Crisp blueprint grid lines in screen space
@@ -196,22 +196,36 @@ fragment float4 scannerCompositeFragment(CameraVertexOut in [[stage_in]],
         float diag = smoothstep(0.07, 0.0, abs(fract((px.x + px.y) * 0.35) - 0.5)) * 0.45;
         float pattern = clamp(max(gridX, gridY) * 0.55 + diag, 0.0, 1.0);
 
-        if (cov < 0.22) {
+        if (cov < 0.08) {
             // UNSCANNED AREA: Bold cobalt blueprint veil + crisp grid
             float3 blueBase = float3(0.09, 0.36, 0.96);
             float3 blueGrid = float3(0.45, 0.78, 1.00);
             float3 tint = mix(blueBase, blueGrid, pattern);
-            float pulse = 0.44 + 0.05 * sin(elapsed * 2.6 + d * 2.0);
+            float pulse = 0.42 + 0.05 * sin(elapsed * 2.6 + d * 2.0);
             rgb = mix(rgb, tint, pulse);
-        } else if (cov < 0.72) {
-            // PARTIALLY SCANNED: Thin amber-cyan frontier fading out as quality builds
-            float t = (cov - 0.22) / 0.50;
-            float frontierEdge = 1.0 - abs(t - 0.5) * 2.0;
-            float3 amberHint = mix(float3(0.98, 0.68, 0.16), float3(0.32, 0.88, 0.96), t);
-            float alpha = mix(0.30, 0.06, t) + frontierEdge * 0.08 * pattern;
-            rgb = mix(rgb, amberHint, clamp(alpha, 0.04, 0.38));
+        } else if (overlayMode < 0.5) {
+            // QUALITY HEATMAP MODE: Shows progressive refinement as user re-scans an area
+            if (cov < 0.38) {
+                // ROUGH (Pass 1): Coral-red warning veil — needs slow follow-up pass & angle
+                float t = (cov - 0.08) / 0.30;
+                float3 roughTint = mix(float3(0.95, 0.24, 0.22), float3(0.98, 0.58, 0.16), t);
+                rgb = mix(rgb, roughTint, mix(0.36, 0.26, t));
+            } else if (cov < 0.72) {
+                // MEDIUM / BUILDING: Warm amber clearing out cleanly toward Studio grade
+                float t = (cov - 0.38) / 0.34;
+                float3 midTint = mix(float3(0.98, 0.68, 0.16), float3(0.24, 0.88, 0.58), t);
+                rgb = mix(rgb, midTint, mix(0.24, 0.04, t));
+            } else if (cov < 0.78) {
+                // Brief emerald frontier flash right as a surface locks into Studio grade
+                float edge = 1.0 - abs(cov - 0.75) / 0.03;
+                rgb = mix(rgb, float3(0.20, 0.94, 0.62), clamp(edge * 0.22, 0.0, 0.22));
+            }
+        } else if (cov < 0.65) {
+            // BLUEPRINT-ONLY MODE: Fades blue out into real photo as coverage fills
+            float t = (cov - 0.08) / 0.57;
+            float3 tint = float3(0.28, 0.72, 1.00);
+            rgb = mix(rgb, tint, mix(0.34, 0.04, t));
         }
-        // cov >= 0.72: Completely clear real-world image!
     }
 
     return float4(clamp(rgb, 0.0, 1.0), 1.0);

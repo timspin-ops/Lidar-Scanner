@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 import simd
 @testable import LumaScan
 
@@ -320,5 +321,201 @@ final class GeometryProcessingTests: XCTestCase {
         XCTAssertTrue(decoded.hasUVs)
         XCTAssertEqual(decoded.uvs.count, unwrapped.uvs.count)
         XCTAssertEqual(decoded.triangles, unwrapped.triangles)
+    }
+
+    func testUVTextureBakerProducesNonWhiteFullCoverageAtlas() throws {
+        // Textured wall patch facing +Z toward a synthetic blue-green camera keyframe
+        let verts: [SIMD3<Float>] = [
+            SIMD3<Float>(-0.2, -0.2, 0),
+            SIMD3<Float>(0.2, -0.2, 0),
+            SIMD3<Float>(0.2, 0.2, 0),
+            SIMD3<Float>(-0.2, 0.2, 0)
+        ]
+        let tris: [SIMD3<UInt32>] = [
+            SIMD3<UInt32>(0, 1, 2),
+            SIMD3<UInt32>(0, 2, 3)
+        ]
+        var mesh = ScanMesh(vertices: verts, triangles: tris)
+        mesh.ensureConsistentAttributes()
+
+        // Create a solid deep-teal 64x64 CGImage
+        let w = 64, h = 64
+        var raw = [UInt8](repeating: 0, count: w * h * 4)
+        for p in stride(from: 0, to: raw.count, by: 4) {
+            raw[p] = 20; raw[p + 1] = 110; raw[p + 2] = 135; raw[p + 3] = 255
+        }
+        let ctx = CGContext(
+            data: &raw,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        let cgImage = ctx.makeImage()!
+
+        let camToWorld = simd_float4x4(
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(0, 0, 0.8, 1)
+        )
+        let intrinsics = simd_float3x3(
+            SIMD3<Float>(60, 0, 0),
+            SIMD3<Float>(0, 60, 0),
+            SIMD3<Float>(32, 32, 1)
+        )
+        let kfID = UUID()
+        let kf = KeyframeRecord(
+            id: kfID,
+            imageFilename: "\(kfID.uuidString).jpg",
+            timestamp: 1.0,
+            transformMatrix: KeyframeRecord.flatten(camToWorld),
+            intrinsics: KeyframeRecord.flatten(intrinsics),
+            imageWidth: w,
+            imageHeight: h,
+            sharpnessScore: 30.0,
+            cameraPosition: [0, 0, 0.8]
+        )
+
+        let baked = UVTextureBaker.unwrapAndBake(
+            mesh: mesh,
+            keyframes: [kf],
+            imagesByID: [kfID: cgImage],
+            depthMapsByID: [:],
+            fallbackCloud: PointCloudData(),
+            atlasSize: 512,
+            isDarkScan: false
+        )
+
+        XCTAssertTrue(baked.mesh.hasUVs)
+        let jpegData = try XCTUnwrap(baked.textureJPEG)
+        let atlasImg = try XCTUnwrap(UIImage(data: jpegData)?.cgImage)
+        XCTAssertEqual(atlasImg.width, 512)
+
+        // Verify average color of baked atlas is close to teal (no gray/white sentinel fill!)
+        var checkBytes = [UInt8](repeating: 0, count: 512 * 512 * 4)
+        let outCtx = CGContext(
+            data: &checkBytes,
+            width: 512,
+            height: 512,
+            bitsPerComponent: 8,
+            bytesPerRow: 512 * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        outCtx.draw(atlasImg, in: CGRect(x: 0, y: 0, width: 512, height: 512))
+        XCTAssertLessThan(Int(checkBytes[0]), 60, "Red channel must reflect teal scene, not white-gray sentinel specs")
+    }
+
+    @MainActor
+    func testScanStoreBatchDeleteAndDeleteAll() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("LumaStoreDeleteTests_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = ScanStore(baseDirectory: tmp)
+
+        var mesh = ScanMesh(
+            vertices: [SIMD3<Float>(0, 0, 0), SIMD3<Float>(0.1, 0, 0), SIMD3<Float>(0, 0.1, 0)],
+            triangles: [SIMD3<UInt32>(0, 1, 2)]
+        )
+        mesh.ensureConsistentAttributes()
+
+        var ids: [UUID] = []
+        for idx in 0..<3 {
+            let id = UUID()
+            ids.append(id)
+            let meta = ScanMetadata(
+                id: id,
+                name: "Scan \(idx)",
+                createdAt: Date(),
+                updatedAt: Date(),
+                mode: .object,
+                vertexCount: 3,
+                triangleCount: 1,
+                pointCount: 0,
+                coverageScore: 0.9,
+                boundingBoxMin: .zero,
+                boundingBoxMax: SIMD3<Float>(0.1, 0.1, 0),
+                targetAnchorPosition: nil,
+                isIsolated: false,
+                hasHealedCuts: false,
+                healPassCount: 0,
+                hasWorldMap: false
+            )
+            try store.saveNewScan(
+                metadata: meta,
+                mesh: mesh,
+                pointCloud: PointCloudData(),
+                keyframes: [],
+                keyframeImages: [:],
+                worldMap: nil,
+                thumbnailData: nil
+            )
+        }
+
+        XCTAssertEqual(store.scans.count, 3)
+        store.deleteScans(Set([ids[0], ids[1]]))
+        XCTAssertEqual(store.scans.count, 1)
+        XCTAssertEqual(store.scans.first?.id, ids[2])
+
+        store.deleteAllScans()
+        XCTAssertEqual(store.scans.count, 0)
+    }
+
+    func testPlanarFlattenAndSimplifyCleansWobblyWallWhilePreservingDetail() {
+        var verts: [SIMD3<Float>] = []
+        var tris: [SIMD3<UInt32>] = []
+        let cols = 10
+        for j in 0..<cols {
+            for i in 0..<cols {
+                let x = Float(i) * 0.10
+                let z = Float(j) * 0.10
+                let isSpire = (i == 8 && j == 5)
+                let ripple = (i > 0 && i < cols - 1 && j > 0 && j < cols - 1)
+                    ? sin(Float(i) * 1.9 + Float(j) * 2.3) * 0.009
+                    : 0.0
+                verts.append(SIMD3<Float>(x, isSpire ? 0.26 : ripple, z))
+            }
+        }
+        for j in 0..<(cols - 1) {
+            for i in 0..<(cols - 1) {
+                let a = UInt32(j * cols + i)
+                let b = UInt32(j * cols + i + 1)
+                let c = UInt32((j + 1) * cols + i)
+                let d = UInt32((j + 1) * cols + i + 1)
+                tris.append(SIMD3<UInt32>(a, c, b))
+                tris.append(SIMD3<UInt32>(b, c, d))
+            }
+        }
+
+        var mesh = ScanMesh(vertices: verts, triangles: tris)
+        mesh.ensureConsistentAttributes()
+
+        let origWallAbsY = mesh.vertices
+            .filter { $0.x > 0.15 && $0.x < 0.55 && $0.z > 0.15 && $0.z < 0.75 }
+            .map { abs($0.y) }
+        let origMeanRipple = origWallAbsY.reduce(0, +) / Float(max(1, origWallAbsY.count))
+
+        var opts = SimplifyOptions()
+        opts.flattenPlanarSurfaces = true
+        opts.flattenStrength = 0.90
+        opts.smoothMicroRipples = true
+        opts.targetReductionRatio = 0.45
+        opts.detailPreservation = 0.85
+
+        let (cleaned, report) = AdaptiveMeshSimplifier.cleanAndSimplify(mesh, options: opts)
+
+        XCTAssertGreaterThanOrEqual(report.flatRegionsFlattened, 1, "Should detect and flatten the noisy wall region")
+        XCTAssertLessThan(cleaned.triangles.count, mesh.triangles.count, "Should simplify flat surface triangles")
+
+        let newWallAbsY = cleaned.vertices
+            .filter { $0.x > 0.15 && $0.x < 0.55 && $0.z > 0.15 && $0.z < 0.75 }
+            .map { abs($0.y) }
+        let newMeanRipple = newWallAbsY.reduce(0, +) / Float(max(1, newWallAbsY.count))
+        XCTAssertLessThan(newMeanRipple, origMeanRipple * 0.45, "Flattened wall should have substantially less ripple")
+
+        let maxPeakY = cleaned.vertices.map(\.y).max() ?? 0
+        XCTAssertGreaterThan(maxPeakY, 0.20, "High-curvature spire detail must be preserved")
     }
 }

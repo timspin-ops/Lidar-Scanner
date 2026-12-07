@@ -4,11 +4,12 @@ import UIKit
 import simd
 
 struct ScannerView: View {
+    @EnvironmentObject private var preferences: ScanPreferences
+
     let initialMode: ScanMode
     let onFinish: (CapturedScanPayload) -> Void
     let onCancel: () -> Void
 
-    @AppStorage("luma.lastScanMode") private var lastScanModeRaw: String = ScanMode.object.rawValue
     @StateObject private var manager = LiDARScanManager()
     @StateObject private var nightVision = NightVisionLiDARManager()
 
@@ -46,14 +47,13 @@ struct ScannerView: View {
             )
             .ignoresSafeArea()
 
-            // Corner viewfinder brackets (replaces distracting center circle)
             if !isStandaloneNightVision {
                 ViewfinderBracketsView(isRecording: manager.isRecording)
                     .allowsHitTesting(false)
             }
 
-            // Directional edge chevrons pointing toward unscanned areas on the scene
-            if !isStandaloneNightVision && manager.isRecording && manager.overlayMode == .unscannedMask {
+            if !isStandaloneNightVision && manager.isRecording &&
+                (manager.overlayMode == .qualityMap || manager.overlayMode == .unscannedMask) {
                 UnscannedDirectionChevrons(direction: manager.coaching.unscannedDirection)
                     .allowsHitTesting(false)
             }
@@ -74,6 +74,7 @@ struct ScannerView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            selectedPalette = preferences.nightPalette
             startCurrentSession()
         }
         .onDisappear {
@@ -83,7 +84,7 @@ struct ScannerView: View {
         }
     }
 
-    // MARK: - Top HUD
+    // MARK: - Top HUD & Smart Coaching Banner
 
     private var topHUD: some View {
         VStack(spacing: 8) {
@@ -97,7 +98,7 @@ struct ScannerView: View {
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 36, height: 36)
-                        .background(Color.black.opacity(0.68))
+                        .background(Color.black.opacity(0.72))
                         .clipShape(Circle())
                         .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.5))
                 }
@@ -111,7 +112,7 @@ struct ScannerView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: 220)
                     .onChange(of: nightSubMode) { _, _ in
                         startCurrentSession()
                     }
@@ -122,7 +123,7 @@ struct ScannerView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: 245)
                 }
 
                 Spacer()
@@ -135,7 +136,7 @@ struct ScannerView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 36, height: 36)
-                            .background(Color.black.opacity(0.68))
+                            .background(Color.black.opacity(0.72))
                             .clipShape(Circle())
                             .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.5))
                     }
@@ -144,13 +145,12 @@ struct ScannerView: View {
                 }
             }
 
-            // Compact live telemetry & coaching strip
             if isStandaloneNightVision {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Circle().fill(Color.green).frame(width: 6, height: 6)
                     Text("CAMERA OFF · INFRARED LIDAR")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(.white.opacity(0.88))
                     if let minD = nightVision.nearestDistanceMeters {
                         Text(String(format: "· MIN %.2fm", minD))
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -158,25 +158,31 @@ struct ScannerView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.72))
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.76))
                 .clipShape(Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.5))
             } else {
+                // High-visibility actionable guidance card
                 HStack(spacing: 8) {
-                    Circle()
-                        .fill(coachDotColor)
-                        .frame(width: 7, height: 7)
+                    Image(systemName: manager.coaching.guidanceIcon)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(coachDotColor)
+
                     Text(manager.coaching.guidanceHint)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.white)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.72))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.5))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.78))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(coachDotColor.opacity(0.65), lineWidth: 1)
+                )
             }
         }
     }
@@ -218,16 +224,16 @@ struct ScannerView: View {
         }
     }
 
-    // MARK: - Bottom Controls & Mode Wheel
+    // MARK: - Bottom Controls, Quality Bar & Mode Wheel
 
     private var bottomControls: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 9) {
             if activeMode == .night {
-                // Palette selector for Night Vision / Dark Scan
                 HStack(spacing: 8) {
                     ForEach(NightPalette.allCases) { palette in
                         Button {
                             selectedPalette = palette
+                            preferences.nightPalette = palette
                             manager.nightPalette = palette
                             sharedRenderer?.setNightAppearance(
                                 cameraHidden: true,
@@ -239,38 +245,58 @@ struct ScannerView: View {
                                 .foregroundStyle(selectedPalette == palette ? .black : .white.opacity(0.75))
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 5)
-                                .background(selectedPalette == palette ? Color.white : Color.black.opacity(0.68))
+                                .background(selectedPalette == palette ? Color.white : Color.black.opacity(0.72))
                                 .clipShape(Capsule())
                                 .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.5))
                         }
                     }
                 }
             } else {
-                // Crisp hardware telemetry readout
-                HStack(spacing: 10) {
-                    Text("\(manager.coaching.voxelResolutionMM)mm TSDF")
-                    Text("·")
-                    Text("\(manager.coaching.voxelCount / 1000)k vox")
-                    Text("·")
-                    Text("\(manager.coaching.keyframeCount) imgs")
+                // Live Quality Meter + 4-stage legend so users understand Blue -> Red -> Amber -> Clear Studio
+                VStack(spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text("QUALITY \(Int((manager.coaching.qualityScore * 100).rounded()))%")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.14))
+                                Capsule()
+                                    .fill(qualityBarColor)
+                                    .frame(width: max(4, geo.size.width * CGFloat(manager.coaching.qualityScore)))
+                            }
+                        }
+                        .frame(height: 5)
+                        Text("\(manager.coaching.voxelResolutionMM)mm · \(manager.coaching.keyframeCount) imgs")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+
+                    if manager.overlayMode == .qualityMap {
+                        HStack(spacing: 10) {
+                            legendDot(color: Color(red: 0.25, green: 0.55, blue: 1.0), text: "Unscanned")
+                            legendDot(color: Color(red: 0.95, green: 0.28, blue: 0.24), text: "Rough")
+                            legendDot(color: Color(red: 0.98, green: 0.72, blue: 0.18), text: "Good")
+                            legendDot(color: Color.white, text: "Clear = Studio")
+                        }
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.78))
+                    }
                 }
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.78))
                 .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Color.black.opacity(0.70))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.5))
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.74))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.12), lineWidth: 0.5))
             }
 
-            // Inline camera-style mode selector: OBJECT · ROOM · NIGHT (no popup dialogs)
             if !manager.isRecording {
                 HStack(spacing: 18) {
                     ForEach(ScanMode.allCases) { m in
                         Button {
                             guard activeMode != m else { return }
                             activeMode = m
-                            lastScanModeRaw = m.rawValue
+                            preferences.defaultMode = m
                             startCurrentSession()
                         } label: {
                             Text(m.shortLabel)
@@ -282,7 +308,7 @@ struct ScannerView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
-                .background(Color.black.opacity(0.72))
+                .background(Color.black.opacity(0.74))
                 .clipShape(Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.5))
             }
@@ -343,7 +369,21 @@ struct ScannerView: View {
         }
     }
 
-    // MARK: - Session Switching
+    // MARK: - Helpers
+
+    private func legendDot(color: Color, text: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(text)
+        }
+    }
+
+    private var qualityBarColor: Color {
+        let q = manager.coaching.qualityScore
+        if q >= 0.72 { return .green }
+        if q >= 0.38 { return Color(red: 0.98, green: 0.72, blue: 0.18) }
+        return Color(red: 0.95, green: 0.32, blue: 0.25)
+    }
 
     private func startCurrentSession() {
         manager.nightPalette = selectedPalette
@@ -361,7 +401,7 @@ struct ScannerView: View {
             if let r = activeRenderer {
                 manager.renderer = r
             }
-            manager.startSession(mode: activeMode, isDarkScan: darkFlag)
+            manager.startSession(mode: activeMode, isDarkScan: darkFlag, preferences: preferences)
         }
     }
 
@@ -372,7 +412,8 @@ struct ScannerView: View {
     private var coachDotColor: Color {
         if !manager.coaching.isTrackingNormal { return .orange }
         if manager.coaching.speedStatus == .tooFast { return .yellow }
-        return manager.isRecording ? .green : Color(red: 0.96, green: 0.72, blue: 0.18)
+        if manager.coaching.qualityScore >= 0.72 && manager.isRecording { return .green }
+        return manager.isRecording ? Color(red: 0.96, green: 0.72, blue: 0.18) : Color(red: 0.35, green: 0.68, blue: 1.0)
     }
 }
 
@@ -387,24 +428,23 @@ private struct ViewfinderBracketsView: View {
             let h = geo.size.height
             let pad: CGFloat = 28
             let arm: CGFloat = 18
-            let topOffset: CGFloat = 112
-            let botOffset: CGFloat = 210
+            let topOffset: CGFloat = 116
+            let botOffset: CGFloat = 220
             let col = isRecording ? Color.white.opacity(0.45) : Color.white.opacity(0.26)
 
             Path { p in
-                // Top-left
                 p.move(to: CGPoint(x: pad, y: topOffset + arm))
                 p.addLine(to: CGPoint(x: pad, y: topOffset))
                 p.addLine(to: CGPoint(x: pad + arm, y: topOffset))
-                // Top-right
+
                 p.move(to: CGPoint(x: w - pad - arm, y: topOffset))
                 p.addLine(to: CGPoint(x: w - pad, y: topOffset))
                 p.addLine(to: CGPoint(x: w - pad, y: topOffset + arm))
-                // Bottom-left
+
                 p.move(to: CGPoint(x: pad, y: h - botOffset - arm))
                 p.addLine(to: CGPoint(x: pad, y: h - botOffset))
                 p.addLine(to: CGPoint(x: pad + arm, y: h - botOffset))
-                // Bottom-right
+
                 p.move(to: CGPoint(x: w - pad - arm, y: h - botOffset))
                 p.addLine(to: CGPoint(x: w - pad, y: h - botOffset))
                 p.addLine(to: CGPoint(x: w - pad, y: h - botOffset - arm))
@@ -422,11 +462,11 @@ private struct UnscannedDirectionChevrons: View {
         ZStack {
             if len > 0.22 {
                 if direction.x > 0.35 {
-                    edgeBadge(symbol: "chevron.right", label: "UNSCANNED")
+                    edgeBadge(symbol: "chevron.right", label: "SCAN RIGHT")
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .padding(.trailing, 18)
                 } else if direction.x < -0.35 {
-                    edgeBadge(symbol: "chevron.left", label: "UNSCANNED")
+                    edgeBadge(symbol: "chevron.left", label: "SCAN LEFT")
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.leading, 18)
                 }
@@ -434,11 +474,11 @@ private struct UnscannedDirectionChevrons: View {
                 if direction.y < -0.40 {
                     edgeBadge(symbol: "chevron.up", label: "TILT UP")
                         .frame(maxHeight: .infinity, alignment: .top)
-                        .padding(.top, 118)
+                        .padding(.top, 122)
                 } else if direction.y > 0.40 {
                     edgeBadge(symbol: "chevron.down", label: "TILT DOWN")
                         .frame(maxHeight: .infinity, alignment: .bottom)
-                        .padding(.bottom, 224)
+                        .padding(.bottom, 232)
                 }
             }
         }
@@ -454,7 +494,7 @@ private struct UnscannedDirectionChevrons: View {
         .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.62))
+        .background(Color.black.opacity(0.68))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)

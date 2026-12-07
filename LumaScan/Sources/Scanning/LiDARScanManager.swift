@@ -27,6 +27,8 @@ private final class CaptureState: @unchecked Sendable {
     var tsdfVolume = SparseTSDFVolume(voxelSize: 0.008)
     var voxelGrid = SpatialVoxelGrid(voxelSize: 0.008)
     var scanMode: ScanMode = .object
+    var maxDepthMeters: Float = 2.6
+    var maxKeyframes: Int = 72
     var isDarkScan = false
     var healRegion: HealRegion?
 
@@ -52,7 +54,7 @@ private final class CaptureState: @unchecked Sendable {
 
 private final class OverlaySettingsBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var mode: LiveOverlayMode = .unscannedMask
+    private var mode: LiveOverlayMode = .qualityMap
     private var cameraHidden = false
     private var palette: NightPalette = .phosphor
 
@@ -82,7 +84,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var radarCameraPos: SIMD2<Float> = .zero
     @Published private(set) var radarCameraYaw: Float = 0
 
-    @Published var overlayMode: LiveOverlayMode = .unscannedMask {
+    @Published var overlayMode: LiveOverlayMode = .qualityMap {
         didSet { settingsBox.setOverlayMode(overlayMode) }
     }
 
@@ -102,6 +104,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
 
     private(set) var scanMode: ScanMode = .object
     private var isDarkScanActive = false
+    private var hapticsEnabled = true
 
     nonisolated private let capture = CaptureState()
     nonisolated private let settingsBox = OverlaySettingsBox()
@@ -125,17 +128,28 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         mode: ScanMode,
         isDarkScan: Bool = false,
         healRegion: HealRegion? = nil,
-        initialWorldMap: ARWorldMap? = nil
+        initialWorldMap: ARWorldMap? = nil,
+        preferences: ScanPreferences? = nil
     ) {
         self.scanMode = mode
         self.isDarkScanActive = isDarkScan
+        self.hapticsEnabled = preferences?.hapticsEnabled ?? true
 
-        let voxelSize = healRegion != nil ? Float(0.005) : mode.voxelSizeMeters
+        if let preferences {
+            self.overlayMode = preferences.defaultOverlay
+            self.nightPalette = preferences.nightPalette
+        }
+
+        let voxelSize = healRegion != nil ? Float(0.005) : (preferences?.voxelSize(for: mode) ?? mode.voxelSizeMeters)
+        let maxDepth = preferences?.effectiveMaxDepth(for: mode) ?? mode.maxDepthMeters
+        let maxKFs = healRegion != nil ? 28 : (preferences?.texturePreset.maxKeyframes ?? 72)
         settingsBox.setNightAppearance(hidden: isDarkScan, palette: nightPalette)
         renderer?.setNightAppearance(cameraHidden: isDarkScan, palette: nightPalette)
 
         capture.lock.lock()
         capture.scanMode = mode
+        capture.maxDepthMeters = maxDepth
+        capture.maxKeyframes = maxKFs
         capture.isDarkScan = isDarkScan
         capture.healRegion = healRegion
         capture.tsdfVolume = SparseTSDFVolume(voxelSize: voxelSize, maxBlocks: mode == .space ? 18_000 : 14_000)
@@ -247,6 +261,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         let tsdf = capture.tsdfVolume
         let grid = capture.voxelGrid
         let currentMode = capture.scanMode
+        let maxDepthRange = capture.maxDepthMeters
         let darkFlag = capture.isDarkScan
         capture.lock.unlock()
 
@@ -348,6 +363,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         let alreadyBusy = capture.isProcessingFrame
         let currentlyRecording = capture.recordingFlag
         let currentMode = capture.scanMode
+        let maxDepthRange = capture.maxDepthMeters
         let darkFlag = capture.isDarkScan
         let activeHeal = capture.healRegion
         let prevPos = capture.lastCameraPosition
@@ -412,7 +428,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                         intrinsics: frame.camera.intrinsics,
                         imageWidth: CVPixelBufferGetWidth(frame.capturedImage),
                         imageHeight: CVPixelBufferGetHeight(frame.capturedImage),
-                        maxDepth: currentMode.maxDepthMeters,
+                        maxDepth: maxDepthRange,
                         pixelStride: rayStride,
                         healRegion: activeHeal,
                         captureColor: !darkFlag
@@ -462,9 +478,12 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 self.capture.lock.unlock()
             }
 
-            // Compute live GPU Unscanned-Area Mask at ~12 Hz even before Record is pressed
+            // Compute live GPU Quality / Unscanned Mask at ~12 Hz even before Record is pressed
             var maskBytes: [UInt8]? = nil
             var unscannedRatio: Float = 1.0
+            var roughRatio: Float = 0
+            var studioRatio: Float = 0
+            var avgQuality: Float = 0
             var unscannedDir: SIMD2<Float> = .zero
             if (timestamp - prevMaskTime) > 0.08,
                let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
@@ -474,12 +493,15 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                     intrinsics: frame.camera.intrinsics,
                     imageWidth: CVPixelBufferGetWidth(frame.capturedImage),
                     imageHeight: CVPixelBufferGetHeight(frame.capturedImage),
-                    maxDepth: currentMode.maxDepthMeters,
+                    maxDepth: maxDepthRange,
                     outWidth: 96,
                     outHeight: 72
                 )
                 maskBytes = res.bytes
                 unscannedRatio = res.unscannedRatio
+                roughRatio = res.roughRatio
+                studioRatio = res.studioRatio
+                avgQuality = res.averageQuality
                 unscannedDir = res.unscannedScreenDir
 
                 self.capture.lock.lock()
@@ -527,7 +549,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 ? min(1.0, 0.72 * sectorAvg + 0.28 * elevAvg)
                 : min(1.0, Float(voxelCount) / 220_000.0)
 
-            let hint = self.buildGuidanceHint(
+            let guidance = self.buildGuidanceHint(
                 isRecording: currentlyRecording,
                 trackingNormal: trackingNormal,
                 relocalized: relocalized,
@@ -536,6 +558,8 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 speedStatus: speedStatus,
                 distanceStatus: distStatus,
                 unscannedRatio: unscannedRatio,
+                roughRatio: roughRatio,
+                studioRatio: studioRatio,
                 unscannedDir: unscannedDir,
                 overallCov: overallCov
             )
@@ -552,13 +576,17 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 overallCoverage: overallCov,
                 coveragePercent: min(100, overallCov * 100),
                 unscannedRatio: maskBytes != nil ? unscannedRatio : 1.0,
+                roughRatio: maskBytes != nil ? roughRatio : 0,
+                studioRatio: maskBytes != nil ? studioRatio : 0,
+                qualityScore: maskBytes != nil ? avgQuality : 0,
                 unscannedDirection: maskBytes != nil ? unscannedDir : .zero,
                 pointCount: ptCount,
                 meshTriangleCount: max(triCount, voxelCount / 6),
                 voxelCount: voxelCount,
                 voxelResolutionMM: Int((tsdf.voxelSize * 1000.0).rounded()),
                 keyframeCount: kfCount,
-                guidanceHint: hint
+                guidanceIcon: guidance.icon,
+                guidanceHint: guidance.hint
             )
 
             let healPct: Float = activeHeal != nil ? min(1.0, Float(healSamples) / 40.0) : 0
@@ -592,10 +620,10 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 if let nextRadarPts {
                     self.radarPoints = nextRadarPts
                 }
-                if didLockKeyframe {
+                if didLockKeyframe && self.hapticsEnabled {
                     self.tickFeedback.impactOccurred(intensity: 0.45)
                 }
-                if speedStatus == .tooFast && currentlyRecording && (timestamp - self.lastTooFastHapticTime) > 1.8 {
+                if self.hapticsEnabled && speedStatus == .tooFast && currentlyRecording && (timestamp - self.lastTooFastHapticTime) > 1.8 {
                     self.lastTooFastHapticTime = timestamp
                     self.notifyFeedback.notificationOccurred(.warning)
                 }
@@ -775,19 +803,29 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
 
         capture.lock.lock()
         let count = capture.keyframes.count
+        let maxKFs = capture.maxKeyframes
+        let existingKFs = capture.keyframes
         let lastPos = capture.lastKeyframePosition
         let lastFwd = capture.lastKeyframeForward
         capture.lock.unlock()
 
-        let maxKFs = healRegion != nil ? 24 : 52
-        guard count < maxKFs else { return false }
-
-        let movedEnough = lastPos.map { simd_distance($0, camPos) >= (healRegion != nil ? 0.08 : 0.14) } ?? true
+        let movedEnough = lastPos.map { simd_distance($0, camPos) >= (healRegion != nil ? 0.08 : 0.13) } ?? true
         let rotatedEnough = lastFwd.map { simd_dot(simd_normalize($0), simd_normalize(camForward)) < 0.93 } ?? true
         guard movedEnough || rotatedEnough else { return false }
 
         let sharpness = computeSharpness(pixelBuffer: frame.capturedImage)
         guard sharpness > 10.0 || count < 4 else { return false }
+
+        // If keyframe buffer is full, replace the blurriest frame if this new frame is noticeably sharper
+        var replaceID: UUID? = nil
+        if count >= maxKFs {
+            if let weakest = existingKFs.min(by: { $0.sharpnessScore < $1.sharpnessScore }),
+               sharpness > weakest.sharpnessScore * 1.15 {
+                replaceID = weakest.id
+            } else {
+                return false
+            }
+        }
 
         let ciImage = CIImage(cvPixelBuffer: frame.capturedImage)
         guard let cgImage = capture.ciContext.createCGImage(ciImage, from: ciImage.extent),
@@ -825,6 +863,11 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         )
 
         capture.lock.lock()
+        if let oldID = replaceID {
+            capture.keyframes.removeAll { $0.id == oldID }
+            capture.keyframeJPEGData.removeValue(forKey: oldID)
+            capture.keyframeDepthData.removeValue(forKey: oldID)
+        }
         capture.keyframes.append(record)
         capture.keyframeJPEGData[id] = jpeg
         if let serializedDepth {
@@ -985,39 +1028,54 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         speedStatus: SpeedCoachingStatus,
         distanceStatus: DistanceCoachingStatus,
         unscannedRatio: Float,
+        roughRatio: Float,
+        studioRatio: Float,
         unscannedDir: SIMD2<Float>,
         overallCov: Float
-    ) -> String {
+    ) -> (hint: String, icon: String) {
         if hasHeal && !relocalized {
-            return "Aim at a familiar angle to align patch"
+            return ("Aim at a familiar angle to align patch", "scope")
         }
         if !trackingNormal {
-            return isDark ? "Slow pan · needs slight ambient light for 3D tracking" : "Move gently to lock tracking"
+            return (
+                isDark ? "Pan slowly · needs slight ambient light for 3D tracking" : "Move gently to lock tracking",
+                "exclamationmark.triangle"
+            )
         }
         if !isRecording {
-            return isDark ? "Camera off · Tap shutter to record in dark" : "Blue overlay shows unscanned areas · Tap shutter"
+            return (
+                isDark ? "Camera off · Tap shutter to record in dark" : "Blue = unscanned · Tap shutter to start",
+                isDark ? "moon.fill" : "camera.viewfinder"
+            )
         }
         if speedStatus == .tooFast {
-            return "Slow down — smoother sweeps build sharper meshes"
+            return ("Slow down — steady sweeps sharpen mesh & UV photo", "tortoise")
         }
         switch distanceStatus {
-        case .tooClose: return "Step back slightly"
-        case .tooFar: return "Move closer for finer LiDAR detail"
+        case .tooClose: return ("Step back slightly for wider tracking", "arrow.down.backward.and.arrow.up.forward")
+        case .tooFar: return ("Move closer for sharper LiDAR detail", "arrow.up.forward.and.arrow.down.backward")
         case .optimal, .unknown: break
         }
         if hasHeal {
-            return "Paint away the remaining blue inside the green sphere"
+            return ("Sweep slowly over red/blue inside the green sphere", "bandage")
         }
         if simd_length(unscannedDir) > 0.25 {
             if abs(unscannedDir.x) > abs(unscannedDir.y) {
-                return unscannedDir.x > 0 ? "Pan right to clear blue areas" : "Pan left to clear blue areas"
+                return unscannedDir.x > 0
+                    ? ("Pan right to cover missed & rough zones", "arrow.right")
+                    : ("Pan left to cover missed & rough zones", "arrow.left")
             } else {
-                return unscannedDir.y > 0 ? "Tilt down to fill lower edge" : "Tilt up to fill upper area"
+                return unscannedDir.y > 0
+                    ? ("Tilt down to fill lower edges", "arrow.down")
+                    : ("Tilt up to fill upper surfaces", "arrow.up")
             }
         }
-        if unscannedRatio < 0.14 || overallCov >= 0.85 {
-            return "Solid coverage · Tap Done when ready"
+        if roughRatio > 0.28 {
+            return ("Re-sweep red/amber areas slowly to boost to Studio grade", "paintbrush")
         }
-        return "Erase the blue grid by sweeping all angles"
+        if (studioRatio > 0.78 && unscannedRatio < 0.10) || overallCov >= 0.88 {
+            return ("Studio quality achieved — tap Done when ready", "checkmark.seal.fill")
+        }
+        return ("Orbit smoothly until overlay clears to clean photo", "arrow.triangle.2.circlepath")
     }
 }

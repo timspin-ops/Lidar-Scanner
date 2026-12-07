@@ -8,8 +8,9 @@ struct BakedTextureResult {
     let textureJPEG: Data?
 }
 
-/// Unwraps a 3D ScanMesh into connected planar UV charts packed into [0, 1]^2,
-/// then bakes an occlusion-aware 2K RGB texture atlas from sharp camera keyframes.
+/// Unwraps a 3D ScanMesh into connected planar UV charts packed cleanly into [0, 1]^2,
+/// then bakes an occlusion-aware RGB texture atlas from sharp camera keyframes with
+/// guaranteed sub-pixel triangle coverage and zero unpainted white-spec holes.
 enum UVTextureBaker {
     private struct UndirectedEdge: Hashable {
         let a: UInt32
@@ -51,6 +52,7 @@ enum UVTextureBaker {
         depthMapsByID: [UUID: KeyframeDepthMap],
         fallbackCloud: PointCloudData,
         atlasSize: Int = 2048,
+        maxKeyframeDimension: Int = 1440,
         isDarkScan: Bool = false
     ) -> BakedTextureResult {
         var m = mesh
@@ -71,7 +73,7 @@ enum UVTextureBaker {
 
         let loadedFrames: [LoadedKeyframe] = keyframes.compactMap { kf in
             guard let cg = imagesByID[kf.id],
-                  let rgba = extractRGBABytes(from: cg, maxDimension: 1440) else {
+                  let rgba = extractRGBABytes(from: cg, maxDimension: maxKeyframeDimension) else {
                 return nil
             }
             let camToWorld = kf.simdTransform
@@ -93,7 +95,7 @@ enum UVTextureBaker {
             return BakedTextureResult(mesh: unwrapped, textureJPEG: nil)
         }
 
-        // Also update vertex colors cleanly as fallback / OBJ backup
+        // Propagate clean vertex colors across the mesh as seamless fallback
         MeshTexturer.colorizeMesh(
             &unwrapped,
             keyframes: keyframes,
@@ -102,11 +104,11 @@ enum UVTextureBaker {
             fallbackCloud: fallbackCloud
         )
 
-        // 3. Allocate RGBA atlas buffer (initialized to sentinel alpha=0 so we know unfilled texels)
+        // 3. Allocate RGBA atlas buffer (alpha = 0 sentinel for unfilled texels)
         let size = max(512, min(2048, atlasSize))
         var atlas = [UInt8](repeating: 0, count: size * size * 4)
 
-        // 4. Rasterize each triangle into the atlas & sample sharpest occlusion-verified keyframes
+        // 4. Rasterize every triangle into the atlas & sample sharpest occlusion-verified keyframes
         let vCount = unwrapped.vertices.count
         for tri in unwrapped.triangles {
             let i0 = Int(tri.x), i1 = Int(tri.y), i2 = Int(tri.z)
@@ -127,7 +129,7 @@ enum UVTextureBaker {
                 let dist = simd_length(toCam)
                 guard dist > 0.12, dist < 5.5 else { continue }
                 let facing = simd_dot(faceNormal, toCam / dist)
-                guard facing > 0.12 else { continue }
+                guard facing > 0.10 else { continue }
 
                 let cam4 = kf.viewMatrix * SIMD4<Float>(faceCenter.x, faceCenter.y, faceCenter.z, 1.0)
                 let depth = -cam4.z
@@ -141,7 +143,7 @@ enum UVTextureBaker {
                 let sY = Float(kf.height) / Float(max(1, kf.record.imageHeight))
                 let u = (cam4.x / depth) * fx * sX + cx * sX
                 let v = (-cam4.y / depth) * fy * sY + cy * sY
-                guard u >= -40, u < Float(kf.width + 40), v >= -40, v < Float(kf.height + 40) else { continue }
+                guard u >= -48, u < Float(kf.width + 48), v >= -48, v < Float(kf.height + 48) else { continue }
 
                 let sharp = min(2.0, max(0.35, kf.record.sharpnessScore / 22.0))
                 let score = (facing * facing * facing) * sharp / (0.25 + dist)
@@ -152,7 +154,6 @@ enum UVTextureBaker {
                 candidates.removeSubrange(5..<candidates.count)
             }
 
-            // Atlas bounding box in pixel coords
             let sx0 = uv0.x * Float(size), sy0 = uv0.y * Float(size)
             let sx1 = uv1.x * Float(size), sy1 = uv1.y * Float(size)
             let sx2 = uv2.x * Float(size), sy2 = uv2.y * Float(size)
@@ -163,101 +164,60 @@ enum UVTextureBaker {
             let maxPy = min(size - 1, Int(ceil(max(sy0, max(sy1, sy2)))) + 1)
 
             let denom = (sy1 - sy2) * (sx0 - sx2) + (sx2 - sx1) * (sy0 - sy2)
-            guard abs(denom) > 1e-5 else { continue }
-            let invDenom = 1.0 / denom
+            var paintedAnyPixel = false
 
-            for py in minPy...maxPy {
-                let y = Float(py) + 0.5
-                for px in minPx...maxPx {
-                    let x = Float(px) + 0.5
-                    let w0 = ((sy1 - sy2) * (x - sx2) + (sx2 - sx1) * (y - sy2)) * invDenom
-                    let w1 = ((sy2 - sy0) * (x - sx2) + (sx0 - sx2) * (y - sy2)) * invDenom
-                    let w2 = 1.0 - w0 - w1
-                    guard w0 >= -0.02, w1 >= -0.02, w2 >= -0.02 else { continue }
+            if abs(denom) > 1e-5 {
+                let invDenom = 1.0 / denom
+                for py in minPy...maxPy {
+                    let y = Float(py) + 0.5
+                    for px in minPx...maxPx {
+                        let x = Float(px) + 0.5
+                        let w0 = ((sy1 - sy2) * (x - sx2) + (sx2 - sx1) * (y - sy2)) * invDenom
+                        let w1 = ((sy2 - sy0) * (x - sx2) + (sx0 - sx2) * (y - sy2)) * invDenom
+                        let w2 = 1.0 - w0 - w1
+                        guard w0 >= -0.04, w1 >= -0.04, w2 >= -0.04 else { continue }
 
-                    let cw0 = max(0, w0), cw1 = max(0, w1), cw2 = max(0, w2)
-                    let sumW = cw0 + cw1 + cw2
-                    guard sumW > 1e-6 else { continue }
-                    let bw0 = cw0 / sumW, bw1 = cw1 / sumW, bw2 = cw2 / sumW
+                        let cw0 = max(0, w0), cw1 = max(0, w1), cw2 = max(0, w2)
+                        let sumW = cw0 + cw1 + cw2
+                        guard sumW > 1e-6 else { continue }
+                        let bw0 = cw0 / sumW, bw1 = cw1 / sumW, bw2 = cw2 / sumW
 
-                    let worldPos = p0 * bw0 + p1 * bw1 + p2 * bw2
-                    let worldNorm = simd_normalize(n0 * bw0 + n1 * bw1 + n2 * bw2)
+                        let worldPos = p0 * bw0 + p1 * bw1 + p2 * bw2
+                        let worldNorm = simd_normalize(n0 * bw0 + n1 * bw1 + n2 * bw2)
+                        let fallbackRGB = c0 * bw0 + c1 * bw1 + c2 * bw2
 
-                    var bestCol1 = SIMD3<Float>.zero
-                    var bestW1: Float = 0
-                    var bestCol2 = SIMD3<Float>.zero
-                    var bestW2: Float = 0
+                        let finalRGB = samplePhotoColor(
+                            worldPos: worldPos,
+                            worldNorm: worldNorm,
+                            candidates: candidates,
+                            loadedFrames: loadedFrames,
+                            fallbackColor: fallbackRGB
+                        )
 
-                    for cand in candidates {
-                        let kf = loadedFrames[cand.kfIdx]
-                        let cam4 = kf.viewMatrix * SIMD4<Float>(worldPos.x, worldPos.y, worldPos.z, 1.0)
-                        let depth = -cam4.z
-                        guard depth > 0.12 else { continue }
-
-                        let toCam = kf.cameraPos - worldPos
-                        let dist = simd_length(toCam)
-                        let facing = simd_dot(worldNorm, toCam / max(1e-5, dist))
-                        guard facing > 0.12 else { continue }
-
-                        let fx = kf.intrinsics.columns.0.x
-                        let fy = kf.intrinsics.columns.1.y
-                        let cx = kf.intrinsics.columns.2.x
-                        let cy = kf.intrinsics.columns.2.y
-                        let sX = Float(kf.width) / Float(max(1, kf.record.imageWidth))
-                        let sY = Float(kf.height) / Float(max(1, kf.record.imageHeight))
-                        let u = (cam4.x / depth) * fx * sX + cx * sX
-                        let v = (-cam4.y / depth) * fy * sY + cy * sY
-
-                        let ix = Int(u.rounded())
-                        let iy = Int(v.rounded())
-                        guard ix >= 1, ix < kf.width - 1, iy >= 1, iy < kf.height - 1 else { continue }
-
-                        // Depth-map occlusion check eliminates back-face bleed-through
-                        if let dMap = kf.depthMap {
-                            if let measuredD = dMap.sampleBilinear(u: u / Float(kf.width), v: v / Float(kf.height)) {
-                                if depth > measuredD + 0.065 {
-                                    continue
-                                }
-                            }
-                        }
-
-                        let nx = (u / Float(kf.width)) - 0.5
-                        let ny = (v / Float(kf.height)) - 0.5
-                        let centerWeight = max(0.15, 1.0 - 1.35 * sqrt(nx * nx + ny * ny))
-                        let sharp = min(2.0, max(0.4, kf.record.sharpnessScore / 22.0))
-                        let w = (facing * facing * facing) * centerWeight * sharp / (0.25 + dist)
-
-                        let sampleCol = bilinearSampleRGB(bytes: kf.rgbaBytes, width: kf.width, height: kf.height, u: u, v: v)
-                        if w > bestW1 {
-                            bestW2 = bestW1; bestCol2 = bestCol1
-                            bestW1 = w; bestCol1 = sampleCol
-                        } else if w > bestW2 {
-                            bestW2 = w; bestCol2 = sampleCol
-                        }
+                        paintPixel(&atlas, size: size, px: px, py: py, rgb: finalRGB)
+                        paintedAnyPixel = true
                     }
-
-                    let finalRGB: SIMD3<Float>
-                    if bestW1 > 0.001 {
-                        if bestW2 > bestW1 * 0.35 {
-                            finalRGB = (bestCol1 * bestW1 + bestCol2 * bestW2) / (bestW1 + bestW2)
-                        } else {
-                            finalRGB = bestCol1
-                        }
-                    } else {
-                        finalRGB = c0 * bw0 + c1 * bw1 + c2 * bw2
-                    }
-
-                    let outIdx = (py * size + px) * 4
-                    atlas[outIdx] = UInt8(simd_clamp(finalRGB.x * 255.0, 0, 255))
-                    atlas[outIdx + 1] = UInt8(simd_clamp(finalRGB.y * 255.0, 0, 255))
-                    atlas[outIdx + 2] = UInt8(simd_clamp(finalRGB.z * 255.0, 0, 255))
-                    atlas[outIdx + 3] = 255
                 }
+            }
+
+            // Guarantee sub-pixel / thin triangles ALWAYS paint their centroid texel (eliminates white specs!)
+            if !paintedAnyPixel {
+                let cPx = min(size - 1, max(0, Int(((sx0 + sx1 + sx2) / 3.0).rounded())))
+                let cPy = min(size - 1, max(0, Int(((sy0 + sy1 + sy2) / 3.0).rounded())))
+                let fallbackRGB = (c0 + c1 + c2) / 3.0
+                let finalRGB = samplePhotoColor(
+                    worldPos: faceCenter,
+                    worldNorm: faceNormal,
+                    candidates: candidates,
+                    loadedFrames: loadedFrames,
+                    fallbackColor: fallbackRGB
+                )
+                paintPixel(&atlas, size: size, px: cPx, py: cPy, rgb: finalRGB)
             }
         }
 
-        // 5. Dilate filled pixels outward by 3px to prevent mipmap/bilinear gutter seams
-        dilateAtlasGutters(&atlas, size: size, radius: 3)
+        // 5. Dilate filled pixels outward by 6px & fill leftover margin with scene average (zero white specks)
+        dilateAtlasGutters(&atlas, size: size, radius: 6)
 
         let jpeg = encodeAtlasJPEG(rgba: &atlas, size: size)
         return BakedTextureResult(mesh: unwrapped, textureJPEG: jpeg)
@@ -297,34 +257,64 @@ enum UVTextureBaker {
         }
 
         // Partition connected nearly-planar face patches
-        let cosThreshold: Float = 0.62 // ~51 deg max divergence inside one chart
+        let cosThreshold: Float = 0.56 // ~55 deg tolerance keeps larger continuous charts
         var visited = Array(repeating: false, count: tCount)
-        var charts: [ChartData] = []
+        var faceChartID = Array(repeating: -1, count: tCount)
+        var chartFaceLists: [[Int]] = []
 
         for seedFace in 0..<tCount where !visited[seedFace] {
             visited[seedFace] = true
             let seedN = faceNormals[seedFace]
             var queue = [seedFace]
             var chartFaces: [Int] = []
-            var avgN = seedN
+            let cid = chartFaceLists.count
 
             var head = 0
             while head < queue.count {
                 let curr = queue[head]
                 head += 1
                 chartFaces.append(curr)
-                if chartFaces.count >= 4500 { break }
+                faceChartID[curr] = cid
+                if chartFaces.count >= 5000 { break }
                 for nb in faceAdj[curr] where !visited[nb] {
                     if simd_dot(faceNormals[nb], seedN) >= cosThreshold {
                         visited[nb] = true
                         queue.append(nb)
-                        avgN += faceNormals[nb]
                     }
                 }
             }
+            chartFaceLists.append(chartFaces)
+        }
 
+        // Merge tiny charts (< 5 faces) into adjacent larger charts to reduce seams and tiny islands
+        for cid in 0..<chartFaceLists.count {
+            let faces = chartFaceLists[cid]
+            guard !faces.isEmpty, faces.count < 5 else { continue }
+            var neighborCounts: [Int: Int] = [:]
+            for fi in faces {
+                for nb in faceAdj[fi] {
+                    let nCid = faceChartID[nb]
+                    if nCid != cid && nCid >= 0 && !chartFaceLists[nCid].isEmpty {
+                        neighborCounts[nCid, default: 0] += 1
+                    }
+                }
+            }
+            if let bestTarget = neighborCounts.max(by: { $0.value < $1.value })?.key {
+                for fi in faces {
+                    faceChartID[fi] = bestTarget
+                    chartFaceLists[bestTarget].append(fi)
+                }
+                chartFaceLists[cid].removeAll()
+            }
+        }
+
+        var charts: [ChartData] = []
+        charts.reserveCapacity(chartFaceLists.count)
+        for chartFaces in chartFaceLists where !chartFaces.isEmpty {
+            var avgN = SIMD3<Float>.zero
+            for fi in chartFaces { avgN += faceNormals[fi] }
             let normLen = simd_length(avgN)
-            let n = normLen > 1e-6 ? (avgN / normLen) : seedN
+            let n = normLen > 1e-6 ? (avgN / normLen) : faceNormals[chartFaces[0]]
             let refUp = abs(n.y) < 0.85 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
             let tU = simd_normalize(simd_cross(refUp, n))
             let tV = simd_normalize(simd_cross(n, tU))
@@ -361,14 +351,14 @@ enum UVTextureBaker {
             ))
         }
 
-        // Shelf-pack charts into [0, 1]^2 with 4px gutter margin
-        let gutterUV = Float(max(4, atlasSize / 350)) / Float(max(512, atlasSize))
+        // Shelf-pack charts into [0, 1]^2 with 6px gutter margin (guaranteed fit)
+        let gutterUV = Float(max(6, atlasSize / 260)) / Float(max(512, atlasSize))
         charts.sort { $0.heightMeters > $1.heightMeters }
 
         let totalAreaMeters = charts.reduce(Float(0)) { $0 + ($1.widthMeters * $1.heightMeters) }
-        var scaleMetersToUV = sqrt(0.55 / max(1e-5, totalAreaMeters))
+        var scaleMetersToUV = sqrt(0.52 / max(1e-5, totalAreaMeters))
 
-        for _ in 0..<12 {
+        for _ in 0..<40 {
             var curX = gutterUV
             var curY = gutterUV
             var rowH: Float = 0
@@ -397,7 +387,7 @@ enum UVTextureBaker {
             }
 
             if fits { break }
-            scaleMetersToUV *= 0.84
+            scaleMetersToUV *= 0.86
         }
 
         // Duplicate boundary vertices per chart to create clean seam-free UV vertices
@@ -437,8 +427,8 @@ enum UVTextureBaker {
                         let localU = ((p2.x - chart.min2D.x) / chart.widthMeters) * chart.atlasSize.x
                         let localV = ((p2.y - chart.min2D.y) / chart.heightMeters) * chart.atlasSize.y
                         let uv = SIMD2<Float>(
-                            simd_clamp(chart.atlasOrigin.x + localU, 0.001, 0.999),
-                            simd_clamp(chart.atlasOrigin.y + localV, 0.001, 0.999)
+                            simd_clamp(chart.atlasOrigin.x + localU, 0.002, 0.998),
+                            simd_clamp(chart.atlasOrigin.y + localV, 0.002, 0.998)
                         )
                         newUVs.append(uv)
                         mapped.append(nextIdx)
@@ -464,6 +454,83 @@ enum UVTextureBaker {
     }
 
     // MARK: - Helpers
+
+    private static func samplePhotoColor(
+        worldPos: SIMD3<Float>,
+        worldNorm: SIMD3<Float>,
+        candidates: [(kfIdx: Int, score: Float)],
+        loadedFrames: [LoadedKeyframe],
+        fallbackColor: SIMD3<Float>
+    ) -> SIMD3<Float> {
+        var bestCol1 = SIMD3<Float>.zero
+        var bestW1: Float = 0
+        var bestCol2 = SIMD3<Float>.zero
+        var bestW2: Float = 0
+
+        for cand in candidates {
+            let kf = loadedFrames[cand.kfIdx]
+            let cam4 = kf.viewMatrix * SIMD4<Float>(worldPos.x, worldPos.y, worldPos.z, 1.0)
+            let depth = -cam4.z
+            guard depth > 0.12 else { continue }
+
+            let toCam = kf.cameraPos - worldPos
+            let dist = simd_length(toCam)
+            let facing = simd_dot(worldNorm, toCam / max(1e-5, dist))
+            guard facing > 0.10 else { continue }
+
+            let fx = kf.intrinsics.columns.0.x
+            let fy = kf.intrinsics.columns.1.y
+            let cx = kf.intrinsics.columns.2.x
+            let cy = kf.intrinsics.columns.2.y
+            let sX = Float(kf.width) / Float(max(1, kf.record.imageWidth))
+            let sY = Float(kf.height) / Float(max(1, kf.record.imageHeight))
+            let u = (cam4.x / depth) * fx * sX + cx * sX
+            let v = (-cam4.y / depth) * fy * sY + cy * sY
+
+            let ix = Int(u.rounded())
+            let iy = Int(v.rounded())
+            guard ix >= 1, ix < kf.width - 1, iy >= 1, iy < kf.height - 1 else { continue }
+
+            if let dMap = kf.depthMap {
+                if let measuredD = dMap.sampleBilinear(u: u / Float(kf.width), v: v / Float(kf.height)) {
+                    if depth > measuredD + 0.065 {
+                        continue
+                    }
+                }
+            }
+
+            let nx = (u / Float(kf.width)) - 0.5
+            let ny = (v / Float(kf.height)) - 0.5
+            let centerWeight = max(0.15, 1.0 - 1.35 * sqrt(nx * nx + ny * ny))
+            let sharp = min(2.0, max(0.4, kf.record.sharpnessScore / 22.0))
+            let w = (facing * facing * facing) * centerWeight * sharp / (0.25 + dist)
+
+            let sampleCol = bilinearSampleRGB(bytes: kf.rgbaBytes, width: kf.width, height: kf.height, u: u, v: v)
+            if w > bestW1 {
+                bestW2 = bestW1; bestCol2 = bestCol1
+                bestW1 = w; bestCol1 = sampleCol
+            } else if w > bestW2 {
+                bestW2 = w; bestCol2 = sampleCol
+            }
+        }
+
+        if bestW1 > 0.001 {
+            if bestW2 > bestW1 * 0.35 {
+                return (bestCol1 * bestW1 + bestCol2 * bestW2) / (bestW1 + bestW2)
+            }
+            return bestCol1
+        }
+        return fallbackColor
+    }
+
+    @inline(__always)
+    private static func paintPixel(_ atlas: inout [UInt8], size: Int, px: Int, py: Int, rgb: SIMD3<Float>) {
+        let outIdx = (py * size + px) * 4
+        atlas[outIdx] = UInt8(simd_clamp((rgb.x * 255.0).rounded(), 0, 255))
+        atlas[outIdx + 1] = UInt8(simd_clamp((rgb.y * 255.0).rounded(), 0, 255))
+        atlas[outIdx + 2] = UInt8(simd_clamp((rgb.z * 255.0).rounded(), 0, 255))
+        atlas[outIdx + 3] = 255
+    }
 
     private static func applyStudioClayShading(_ mesh: inout ScanMesh) {
         mesh.ensureConsistentAttributes()
@@ -530,10 +597,24 @@ enum UVTextureBaker {
                 }
             }
         }
-        // Set any remaining empty background texels to neutral warm gray & opaque alpha
+
+        // Fill any remaining background texels with the scene's own average color (never white specs!)
+        var sumR: Int64 = 0, sumG: Int64 = 0, sumB: Int64 = 0, filledCount: Int64 = 0
+        for p in stride(from: 0, to: atlas.count, by: 16) {
+            if atlas[p + 3] == 255 {
+                sumR += Int64(atlas[p])
+                sumG += Int64(atlas[p + 1])
+                sumB += Int64(atlas[p + 2])
+                filledCount += 1
+            }
+        }
+        let bgR: UInt8 = filledCount > 0 ? UInt8(sumR / filledCount) : 72
+        let bgG: UInt8 = filledCount > 0 ? UInt8(sumG / filledCount) : 74
+        let bgB: UInt8 = filledCount > 0 ? UInt8(sumB / filledCount) : 78
+
         for p in stride(from: 0, to: atlas.count, by: 4) {
             if atlas[p + 3] == 0 {
-                atlas[p] = 180; atlas[p + 1] = 182; atlas[p + 2] = 186; atlas[p + 3] = 255
+                atlas[p] = bgR; atlas[p + 1] = bgG; atlas[p + 2] = bgB; atlas[p + 3] = 255
             }
         }
     }

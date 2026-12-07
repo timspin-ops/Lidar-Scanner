@@ -225,7 +225,8 @@ enum SpeedCoachingStatus: String, Equatable {
 }
 
 enum LiveOverlayMode: String, CaseIterable, Identifiable {
-    case unscannedMask = "Guide"
+    case qualityMap = "Quality"
+    case unscannedMask = "Blueprint"
     case wireframe = "Mesh"
     case clean = "Clean"
 
@@ -233,9 +234,10 @@ enum LiveOverlayMode: String, CaseIterable, Identifiable {
 
     var shaderIndex: Float {
         switch self {
-        case .unscannedMask: return 0
-        case .wireframe: return 1
-        case .clean: return 2
+        case .qualityMap: return 0
+        case .unscannedMask: return 1
+        case .wireframe: return 2
+        case .clean: return 3
         }
     }
 }
@@ -254,13 +256,17 @@ struct ScanCoachingState: Equatable {
     var overallCoverage: Float = 0
     var coveragePercent: Float = 0
     var unscannedRatio: Float = 1.0
+    var roughRatio: Float = 0
+    var studioRatio: Float = 0
+    var qualityScore: Float = 0
     var unscannedDirection: SIMD2<Float> = .zero
     var pointCount: Int = 0
     var meshTriangleCount: Int = 0
     var voxelCount: Int = 0
     var voxelResolutionMM: Int = 8
     var keyframeCount: Int = 0
-    var guidanceHint: String = "Aim at target · Tap shutter to scan"
+    var guidanceIcon: String = "viewfinder"
+    var guidanceHint: String = "Blue = unscanned · Sweep smoothly until clear"
 }
 
 enum ScanViewRenderMode: String, CaseIterable, Identifiable {

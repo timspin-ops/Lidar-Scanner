@@ -279,4 +279,44 @@ final class ScanStore: ObservableObject {
         try? fileManager.removeItem(at: dir)
         loadAllScans()
     }
+
+    func deleteScans(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        for id in ids {
+            let dir = scanDirectory(for: id)
+            try? fileManager.removeItem(at: dir)
+        }
+        loadAllScans()
+    }
+
+    func deleteAllScans() {
+        for scan in scans {
+            let dir = scanDirectory(for: scan.id)
+            try? fileManager.removeItem(at: dir)
+        }
+        loadAllScans()
+    }
+
+    func totalStorageBytes() -> Int64 {
+        guard let enumerator = fileManager.enumerator(
+            at: rootDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            if let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true,
+               let size = values.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
+    }
+
+    var formattedStorageUsage: String {
+        ByteCountFormatter.string(fromByteCount: totalStorageBytes(), countStyle: .file)
+    }
 }

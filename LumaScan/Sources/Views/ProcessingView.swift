@@ -3,6 +3,7 @@ import UIKit
 
 struct ProcessingView: View {
     @EnvironmentObject private var store: ScanStore
+    @EnvironmentObject private var preferences: ScanPreferences
     let payload: CapturedScanPayload
     let onComplete: (ScanMetadata) -> Void
     let onCancel: () -> Void
@@ -109,10 +110,10 @@ struct ProcessingView: View {
             let mode = payload.mode
             let isDark = payload.isDarkScan
 
-            // 1. Complexity-adaptive QEM simplification (keeps high detail on curves, simplifies flat planes)
+            // 1. Complexity-adaptive QEM simplification (respects user's Detail Preset from Dashboard)
             currentStep = 1
-            let targetMaxTris = (mode == .space || mode == .night) ? 140_000 : 120_000
-            let maxError: Float = mode == .object ? 0.0014 : 0.0028
+            let targetMaxTris = preferences.detailPreset.targetMaxTriangles
+            let maxError = preferences.detailPreset.maxGeometricError
             let adaptedMesh: ScanMesh = await Task.detached(priority: .userInitiated) {
                 AdaptiveMeshSimplifier.simplify(
                     rawMesh,
@@ -140,8 +141,9 @@ struct ProcessingView: View {
                 return (imgMap, depthMap)
             }.value
 
-            // 3. Unwrap planar UV charts & bake occlusion-aware 2K texture atlas
-            let atlasSize = mode == .object ? 2048 : 1536
+            // 3. Unwrap planar UV charts & bake occlusion-aware UV photo skin
+            let atlasSize = preferences.texturePreset.atlasSize
+            let maxDim = preferences.texturePreset.maxKeyframeDimension
             let baked: BakedTextureResult = await Task.detached(priority: .userInitiated) {
                 UVTextureBaker.unwrapAndBake(
                     mesh: adaptedMesh,
@@ -150,6 +152,7 @@ struct ProcessingView: View {
                     depthMapsByID: decoded.depths,
                     fallbackCloud: cloud,
                     atlasSize: atlasSize,
+                    maxKeyframeDimension: maxDim,
                     isDarkScan: isDark
                 )
             }.value

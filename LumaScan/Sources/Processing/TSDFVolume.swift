@@ -342,15 +342,16 @@ final class SparseTSDFVolume: @unchecked Sendable {
         }
 
         if bestW <= 0.15 { return 0 }
-        let weightScore = min(1.0, bestW / 3.8)
+        // Multi-pass quality score: builds steadily from rough (0.08..0.38) -> medium (0.38..0.72) -> studio (0.72..1.0)
+        let weightScore = min(1.0, bestW / 12.0)
         let angleCount = Float(bestMask.nonzeroBitCount)
-        let angleScore = min(1.0, angleCount / 2.0)
-        return simd_clamp(0.68 * weightScore + 0.32 * angleScore, 0.05, 1.0)
+        let angleScore = min(1.0, angleCount / 3.0)
+        return simd_clamp(0.62 * weightScore + 0.38 * angleScore, 0.08, 1.0)
     }
 
-    /// Generates an outWidth x outHeight sensor-aligned coverage mask (0 = unscanned, 255 = solid)
-    /// plus the fraction of valid pixels still unscanned and a portrait-screen direction vector
-    /// pointing toward the strongest unscanned region. Acquires the lock once for minimal overhead.
+    /// Generates an outWidth x outHeight sensor-aligned quality mask (0 = unscanned .. 255 = studio grade)
+    /// plus unscanned/rough/studio fractions and a portrait-screen direction vector guiding toward
+    /// unscanned or low-quality spots. Acquires the lock once for minimal overhead.
     func computeCoverageMask(
         depthBuffer: CVPixelBuffer,
         cameraTransform: simd_float4x4,
@@ -360,14 +361,21 @@ final class SparseTSDFVolume: @unchecked Sendable {
         maxDepth: Float,
         outWidth: Int = 96,
         outHeight: Int = 72
-    ) -> (bytes: [UInt8], unscannedRatio: Float, unscannedScreenDir: SIMD2<Float>) {
+    ) -> (
+        bytes: [UInt8],
+        unscannedRatio: Float,
+        roughRatio: Float,
+        studioRatio: Float,
+        averageQuality: Float,
+        unscannedScreenDir: SIMD2<Float>
+    ) {
         let total = outWidth * outHeight
         var mask = [UInt8](repeating: 0, count: total)
 
         CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly) }
         guard let depthBase = CVPixelBufferGetBaseAddress(depthBuffer) else {
-            return (mask, 1.0, .zero)
+            return (mask, 1.0, 0, 0, 0, .zero)
         }
 
         let dW = CVPixelBufferGetWidth(depthBuffer)
@@ -383,7 +391,11 @@ final class SparseTSDFVolume: @unchecked Sendable {
 
         var validCount = 0
         var unscannedCount = 0
+        var roughCount = 0
+        var studioCount = 0
+        var qualSum: Float = 0
         var dirAccum = SIMD2<Float>.zero
+        var dirWeightSum: Float = 0
 
         lock.lock()
         defer { lock.unlock() }
@@ -442,31 +454,43 @@ final class SparseTSDFVolume: @unchecked Sendable {
 
                 var cov: Float = 0
                 if bestW > 0.15 {
-                    let wScore = min(1.0, bestW / 3.5)
-                    let aScore = min(1.0, Float(bestViews.nonzeroBitCount) / 2.0)
-                    cov = simd_clamp(0.7 * wScore + 0.3 * aScore, 0.08, 1.0)
+                    let wScore = min(1.0, bestW / 12.0)
+                    let aScore = min(1.0, Float(bestViews.nonzeroBitCount) / 3.0)
+                    cov = simd_clamp(0.62 * wScore + 0.38 * aScore, 0.09, 1.0)
                 }
                 mask[oy * outWidth + ox] = UInt8(simd_clamp((cov * 255.0).rounded(), 0, 255))
+                qualSum += cov
 
-                if cov < 0.25 {
+                let screenX = 1.0 - 2.0 * vNorm
+                let screenY = 2.0 * uNorm - 1.0
+                if cov < 0.08 {
                     unscannedCount += 1
-                    // Convert landscape-right sensor UV -> portrait UIKit direction (+x right, +y down)
-                    let screenX = 1.0 - 2.0 * vNorm
-                    let screenY = 2.0 * uNorm - 1.0
                     dirAccum += SIMD2<Float>(screenX, screenY)
+                    dirWeightSum += 1.0
+                } else if cov < 0.38 {
+                    roughCount += 1
+                    dirAccum += SIMD2<Float>(screenX, screenY) * 0.55
+                    dirWeightSum += 0.55
+                } else if cov >= 0.72 {
+                    studioCount += 1
                 }
             }
         }
 
-        let ratio = validCount > 0 ? Float(unscannedCount) / Float(validCount) : 1.0
+        let denom = Float(max(1, validCount))
+        let unscannedRatio = validCount > 0 ? Float(unscannedCount) / denom : 1.0
+        let roughRatio = validCount > 0 ? Float(roughCount) / denom : 0
+        let studioRatio = validCount > 0 ? Float(studioCount) / denom : 0
+        let avgQuality = validCount > 0 ? (qualSum / denom) : 0
+
         var dir = SIMD2<Float>.zero
-        if unscannedCount > 24 && ratio > 0.08 && ratio < 0.94 {
-            let avg = dirAccum / Float(unscannedCount)
-            if simd_length(avg) > 0.16 {
+        if dirWeightSum > 18.0 && studioRatio < 0.85 {
+            let avg = dirAccum / dirWeightSum
+            if simd_length(avg) > 0.15 {
                 dir = simd_normalize(avg)
             }
         }
-        return (mask, ratio, dir)
+        return (mask, unscannedRatio, roughRatio, studioRatio, avgQuality, dir)
     }
 
     /// Computes a lightweight 2D XZ footprint snapshot for the live corner radar HUD.

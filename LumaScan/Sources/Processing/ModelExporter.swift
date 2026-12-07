@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import SceneKit
 import simd
 import UIKit
@@ -40,13 +41,48 @@ enum ModelExporter {
 
     static func exportUSDZ(mesh: ScanMesh, textureImage: UIImage? = nil, to url: URL) throws {
         guard !mesh.isEmpty else { throw ExportError.emptyGeometry }
+
+        // Normalize model so X/Z center is at origin and bottom rests at y = 0 for AR Quick Look placement
+        var arMesh = mesh
+        let bounds = arMesh.boundingBox()
+        let centerXZ = SIMD3<Float>(
+            (bounds.min.x + bounds.max.x) * 0.5,
+            bounds.min.y,
+            (bounds.min.z + bounds.max.z) * 0.5
+        )
+        for i in 0..<arMesh.vertices.count {
+            arMesh.vertices[i] -= centerXZ
+        }
+
         let scene = SCNScene()
-        let node = MeshTexturer.makeSceneKitNode(mesh: mesh, renderMode: .textured, textureImage: textureImage)
+        var tempTextureURL: URL? = nil
+        if arMesh.hasUVs, let texData = textureImage?.jpegData(compressionQuality: 0.90) {
+            let tURL = url.deletingLastPathComponent().appendingPathComponent("ar_tex_\(UUID().uuidString).jpg")
+            try? texData.write(to: tURL, options: .atomic)
+            tempTextureURL = tURL
+        }
+
+        let node = MeshTexturer.makeSceneKitNode(mesh: arMesh, renderMode: .textured, textureImage: textureImage)
+        if let tempTextureURL, let mat = node.geometry?.firstMaterial {
+            mat.lightingModel = .physicallyBased
+            mat.diffuse.contents = tempTextureURL
+            mat.roughness.contents = 0.88
+            mat.metalness.contents = 0.0
+        }
         scene.rootNode.addChildNode(node)
+
+        // Force SceneKit to prepare the geometry/material graph before archiving to USDZ
+        let offscreen = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
+        offscreen.scene = scene
+        _ = offscreen.prepare(node, shouldAbortBlock: nil)
+
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
         let ok = scene.write(to: url, options: nil, delegate: nil, progressHandler: nil)
+        if let tempTextureURL {
+            try? FileManager.default.removeItem(at: tempTextureURL)
+        }
         guard ok else { throw ExportError.failedToWriteUSDZ }
     }
 

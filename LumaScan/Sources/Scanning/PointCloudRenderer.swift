@@ -35,7 +35,7 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
     private var pointVertices: [(SIMD4<Float>, SIMD4<Float>)] = []
     private var meshVertices: [(SIMD4<Float>, SIMD4<Float>)] = []
     private var cameraTrail: [SIMD3<Float>] = []
-    private var overlayMode: LiveOverlayMode = .unscannedMask
+    private var overlayMode: LiveOverlayMode = .qualityMap
     private var haloCenter: SIMD3<Float>? = nil
     private var haloRadius: Float = 0
     private var isHealMode: Bool = false
@@ -194,16 +194,12 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
             )
 
             switch mode {
-            case .unscannedMask:
-                if !pts.isEmpty && !camOff {
-                    drawPoints(vertices: Array(pts.prefix(12_000)), uniforms: &sceneUniforms, encoder: encoder)
-                }
+            case .qualityMap, .unscannedMask:
+                // Keep live quality heatmap / blueprint mask crisp without floating point-cloud clutter
+                break
             case .wireframe:
                 if !mesh.isEmpty {
                     drawMeshOverlay(vertices: mesh, uniforms: &sceneUniforms, encoder: encoder)
-                }
-                if !pts.isEmpty {
-                    drawPoints(vertices: Array(pts.prefix(20_000)), uniforms: &sceneUniforms, encoder: encoder)
                 }
             case .clean:
                 break

@@ -67,11 +67,13 @@ enum MeshTexturer {
         }
 
         let regionRadiusSq = onlyInsideRegion.map { $0.radius * $0.radius }
+        var hasValidColor = Array(repeating: false, count: mesh.vertices.count)
 
         for vIdx in 0..<mesh.vertices.count {
             let pos = mesh.vertices[vIdx]
             if let region = onlyInsideRegion, let rSq = regionRadiusSq {
                 if simd_length_squared(pos - region.center) > rSq {
+                    hasValidColor[vIdx] = true
                     continue
                 }
             }
@@ -87,7 +89,7 @@ enum MeshTexturer {
                 let viewDir = toCam / dist
 
                 let facing = simd_dot(normal, viewDir)
-                guard facing > 0.14 else { continue }
+                guard facing > 0.12 else { continue }
 
                 let camSpace4 = kf.viewMatrix * SIMD4<Float>(pos.x, pos.y, pos.z, 1.0)
                 let depth = -camSpace4.z
@@ -133,15 +135,56 @@ enum MeshTexturer {
             if totalWeight > 0.001 {
                 mesh.colors[vIdx] = simd_clamp(weightedColor / totalWeight, .zero, SIMD3<Float>(repeating: 1))
                 mesh.vertexConfidences[vIdx] = min(1.0, max(mesh.vertexConfidences[vIdx], 0.85))
+                hasValidColor[vIdx] = true
             } else {
-                let bk = SIMD3<Int32>(
-                    Int32(floor(pos.x / bucketSize)),
-                    Int32(floor(pos.y / bucketSize)),
-                    Int32(floor(pos.z / bucketSize))
-                )
-                if let pt = cloudBuckets[bk] {
-                    mesh.colors[vIdx] = pt.color
+                let bx = Int32(floor(pos.x / bucketSize))
+                let by = Int32(floor(pos.y / bucketSize))
+                let bz = Int32(floor(pos.z / bucketSize))
+                var accumCol = SIMD3<Float>.zero
+                var hits = 0
+                for dz in Int32(-1)...Int32(1) {
+                    for dy in Int32(-1)...Int32(1) {
+                        for dx in Int32(-1)...Int32(1) {
+                            if let pt = cloudBuckets[SIMD3<Int32>(bx + dx, by + dy, bz + dz)] {
+                                accumCol += pt.color
+                                hits += 1
+                            }
+                        }
+                    }
                 }
+                if hits > 0 {
+                    mesh.colors[vIdx] = accumCol / Float(hits)
+                    hasValidColor[vIdx] = true
+                }
+            }
+        }
+
+        // Propagate real photo/cloud colors across adjacent mesh vertices so unprojected vertices aren't bright gray specks
+        if !mesh.triangles.isEmpty {
+            var adj = [[Int]](repeating: [], count: mesh.vertices.count)
+            for tri in mesh.triangles {
+                let a = Int(tri.x), b = Int(tri.y), c = Int(tri.z)
+                adj[a].append(b); adj[a].append(c)
+                adj[b].append(a); adj[b].append(c)
+                adj[c].append(a); adj[c].append(b)
+            }
+            for _ in 0..<4 {
+                var nextCols = mesh.colors
+                var nextValid = hasValidColor
+                for vi in 0..<mesh.vertices.count where !hasValidColor[vi] {
+                    var sum = SIMD3<Float>.zero
+                    var count = 0
+                    for nb in adj[vi] where hasValidColor[nb] {
+                        sum += mesh.colors[nb]
+                        count += 1
+                    }
+                    if count > 0 {
+                        nextCols[vi] = sum / Float(count)
+                        nextValid[vi] = true
+                    }
+                }
+                mesh.colors = nextCols
+                hasValidColor = nextValid
             }
         }
     }
@@ -271,8 +314,15 @@ enum MeshTexturer {
         case .textured, .pointCloud:
             material.lightingModel = .physicallyBased
             material.diffuse.contents = useUVTexture ? textureImage : UIColor.white
-            material.roughness.contents = 0.72
-            material.metalness.contents = 0.04
+            if useUVTexture {
+                material.diffuse.minificationFilter = .linear
+                material.diffuse.magnificationFilter = .linear
+                material.diffuse.mipFilter = .linear
+                material.diffuse.wrapS = .clamp
+                material.diffuse.wrapT = .clamp
+            }
+            material.roughness.contents = 0.90
+            material.metalness.contents = 0.0
             material.fillMode = .fill
         }
         geometry.materials = [material]

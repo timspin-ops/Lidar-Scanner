@@ -1,3 +1,4 @@
+import ARKit
 import QuickLook
 import SwiftUI
 
@@ -8,14 +9,17 @@ struct QuickLookPreview: UIViewControllerRepresentable {
         Coordinator(url: url)
     }
 
-    func makeUIViewController(context: Context) -> UINavigationController {
+    func makeUIViewController(context: Context) -> QLPreviewController {
         let controller = QLPreviewController()
         controller.dataSource = context.coordinator
-        return UINavigationController(rootViewController: controller)
+        return controller
     }
 
-    func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
-        context.coordinator.url = url
+    func updateUIViewController(_ uiViewController: QLPreviewController, context: Context) {
+        if context.coordinator.url != url {
+            context.coordinator.url = url
+            uiViewController.reloadData()
+        }
     }
 
     final class Coordinator: NSObject, QLPreviewControllerDataSource {
@@ -30,7 +34,9 @@ struct QuickLookPreview: UIViewControllerRepresentable {
         }
 
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
-            url as NSURL
+            let item = ARQuickLookPreviewItem(fileAt: url)
+            item.allowsContentScaling = true
+            return item
         }
     }
 }

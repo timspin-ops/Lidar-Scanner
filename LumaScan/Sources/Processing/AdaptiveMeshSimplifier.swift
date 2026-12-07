@@ -1,9 +1,22 @@
 import Foundation
 import simd
 
-/// Curvature-weighted Quadric Error Metric (QEM) mesh simplifier.
-/// Aggressively decimates flat walls/floors/tables while preserving dense vertices
-/// around curved edges, corners, and fine object geometry.
+struct SimplifyOptions: Equatable {
+    var flattenPlanarSurfaces: Bool = true
+    var flattenStrength: Float = 0.85
+    var smoothMicroRipples: Bool = true
+    var detailPreservation: Float = 0.85
+    var targetReductionRatio: Float = 0.50
+}
+
+struct SimplifyReport: Equatable {
+    let originalTriangles: Int
+    let simplifiedTriangles: Int
+    let flatRegionsFlattened: Int
+}
+
+/// Curvature-weighted Quadric Error Metric (QEM) mesh simplifier and planar surface flattener.
+/// Flattens noisy walls/floors/tables and decimates flat regions while protecting intricate curvature details.
 enum AdaptiveMeshSimplifier {
     private struct Quadric {
         // Symmetric 4x4 matrix stored in 10 upper-triangular Double elements
@@ -84,11 +97,55 @@ enum AdaptiveMeshSimplifier {
         let targetPos: SIMD3<Float>
     }
 
+    static func cleanAndSimplify(
+        _ mesh: ScanMesh,
+        options: SimplifyOptions = SimplifyOptions()
+    ) -> (mesh: ScanMesh, report: SimplifyReport) {
+        let origTris = mesh.triangles.count
+        guard origTris >= 6 else {
+            return (mesh, SimplifyReport(originalTriangles: origTris, simplifiedTriangles: origTris, flatRegionsFlattened: 0))
+        }
+
+        // Weld UV-seam duplicates first so planar flood-fill and QEM never crack along texture chart edges
+        var working = mesh.hasUVs ? weldCoincidentVertices(mesh, tolerance: 0.0003) : mesh
+        working.ensureConsistentAttributes()
+        working.recomputeVertexNormals()
+
+        var flattenedCount = 0
+        if options.flattenPlanarSurfaces && options.flattenStrength > 0.02 {
+            flattenedCount = flattenPlanarRegions(&working, strength: options.flattenStrength)
+        }
+        if options.smoothMicroRipples {
+            bilateralSmoothLowCurvature(&working, iterations: 2, detailPreservation: options.detailPreservation)
+        }
+
+        let targetTris = max(12, Int(Float(working.triangles.count) * (1.0 - simd_clamp(options.targetReductionRatio, 0.05, 0.88))))
+        let maxErr = 0.0012 + (1.0 - simd_clamp(options.detailPreservation, 0, 1)) * 0.0045
+        let curvatureScale = 2.5 + Double(simd_clamp(options.detailPreservation, 0, 1)) * 14.0
+
+        var decimated = simplify(
+            working,
+            targetMaxTriangles: targetTris,
+            maxGeometricError: maxErr,
+            preserveBoundary: true,
+            curvatureWeightScale: curvatureScale
+        )
+        decimated.recomputeVertexNormals()
+
+        let report = SimplifyReport(
+            originalTriangles: origTris,
+            simplifiedTriangles: decimated.triangles.count,
+            flatRegionsFlattened: flattenedCount
+        )
+        return (decimated, report)
+    }
+
     static func simplify(
         _ mesh: ScanMesh,
         targetMaxTriangles: Int,
         maxGeometricError: Float = 0.0025,
-        preserveBoundary: Bool = true
+        preserveBoundary: Bool = true,
+        curvatureWeightScale: Double = 6.0
     ) -> ScanMesh {
         var m = mesh
         m.ensureConsistentAttributes()
@@ -146,7 +203,7 @@ enum AdaptiveMeshSimplifier {
             }
             // Normal spread 0..2 -> high weight on corners & fine sculptural details
             let spread = Double(max(0, 1.0 - minDot))
-            curvatureBoost[vi] = 1.0 + 6.0 * min(1.0, spread)
+            curvatureBoost[vi] = 1.0 + curvatureWeightScale * min(1.0, spread)
         }
 
         // 3. Build initial per-vertex quadrics
@@ -359,5 +416,210 @@ enum AdaptiveMeshSimplifier {
             i = smallest
         }
         return top
+    }
+
+    // MARK: - Planar Surface Flattening & Bilateral Ripple Smoothing
+
+    private static func weldCoincidentVertices(_ mesh: ScanMesh, tolerance: Float) -> ScanMesh {
+        struct Key: Hashable { let x: Int32; let y: Int32; let z: Int32 }
+        var map: [Key: UInt32] = [:]
+        var verts: [SIMD3<Float>] = []
+        var cols: [SIMD3<Float>] = []
+        var confs: [Float] = []
+        var healed: [Bool] = []
+        var remap = Array(repeating: UInt32(0), count: mesh.vertices.count)
+
+        for i in 0..<mesh.vertices.count {
+            let p = mesh.vertices[i]
+            let k = Key(
+                x: Int32((p.x / tolerance).rounded()),
+                y: Int32((p.y / tolerance).rounded()),
+                z: Int32((p.z / tolerance).rounded())
+            )
+            if let existing = map[k] {
+                remap[i] = existing
+            } else {
+                let next = UInt32(verts.count)
+                map[k] = next
+                remap[i] = next
+                verts.append(p)
+                cols.append(i < mesh.colors.count ? mesh.colors[i] : SIMD3<Float>(0.78, 0.80, 0.84))
+                confs.append(i < mesh.vertexConfidences.count ? mesh.vertexConfidences[i] : 0.7)
+                healed.append(i < mesh.vertexIsHealed.count ? mesh.vertexIsHealed[i] : false)
+            }
+        }
+
+        var tris: [SIMD3<UInt32>] = []
+        var classes: [UInt8] = []
+        for (fi, tri) in mesh.triangles.enumerated() {
+            let a = remap[Int(tri.x)], b = remap[Int(tri.y)], c = remap[Int(tri.z)]
+            guard a != b, b != c, a != c else { continue }
+            tris.append(SIMD3<UInt32>(a, b, c))
+            classes.append(fi < mesh.faceClassifications.count ? mesh.faceClassifications[fi] : 0)
+        }
+        return ScanMesh(
+            vertices: verts,
+            colors: cols,
+            triangles: tris,
+            faceClassifications: classes,
+            vertexConfidences: confs,
+            vertexIsHealed: healed
+        )
+    }
+
+    private static func flattenPlanarRegions(_ mesh: inout ScanMesh, strength: Float) -> Int {
+        let tCount = mesh.triangles.count
+        let vCount = mesh.vertices.count
+        guard tCount >= 18, vCount >= 12 else { return 0 }
+
+        var faceNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: tCount)
+        var faceAreas = [Float](repeating: 0, count: tCount)
+        var faceCenters = [SIMD3<Float>](repeating: .zero, count: tCount)
+        var edgeFaces: [EdgePair: [Int]] = [:]
+        edgeFaces.reserveCapacity(tCount * 2)
+
+        for fi in 0..<tCount {
+            let tri = mesh.triangles[fi]
+            let a = Int(tri.x), b = Int(tri.y), c = Int(tri.z)
+            let p0 = mesh.vertices[a], p1 = mesh.vertices[b], p2 = mesh.vertices[c]
+            let cr = simd_cross(p1 - p0, p2 - p0)
+            let doubleArea = simd_length(cr)
+            faceAreas[fi] = doubleArea * 0.5
+            faceNormals[fi] = doubleArea > 1e-8 ? (cr / doubleArea) : SIMD3<Float>(0, 1, 0)
+            faceCenters[fi] = (p0 + p1 + p2) / 3.0
+            edgeFaces[EdgePair(a, b), default: []].append(fi)
+            edgeFaces[EdgePair(b, c), default: []].append(fi)
+            edgeFaces[EdgePair(c, a), default: []].append(fi)
+        }
+
+        var faceAdj = [[Int]](repeating: [], count: tCount)
+        for list in edgeFaces.values where list.count >= 2 {
+            for i in 0..<list.count {
+                for j in (i + 1)..<list.count {
+                    faceAdj[list[i]].append(list[j])
+                    faceAdj[list[j]].append(list[i])
+                }
+            }
+        }
+
+        let cosThreshold: Float = 0.92 // ~23 deg max surface ripple tolerance inside a flat region
+        let maxPlaneDist: Float = 0.032
+        var visited = Array(repeating: false, count: tCount)
+        var flatCount = 0
+
+        // Track vertex face membership to separate patch interior vs corners/border
+        var vertexTotalFaces = Array(repeating: 0, count: vCount)
+        for tri in mesh.triangles {
+            vertexTotalFaces[Int(tri.x)] += 1
+            vertexTotalFaces[Int(tri.y)] += 1
+            vertexTotalFaces[Int(tri.z)] += 1
+        }
+
+        for seed in 0..<tCount where !visited[seed] && faceAreas[seed] > 1e-7 {
+            visited[seed] = true
+            let seedN = faceNormals[seed]
+            let seedC = faceCenters[seed]
+            var queue = [seed]
+            var patchFaces: [Int] = []
+            var areaSum: Float = 0
+            var normalWeightedSum = SIMD3<Float>.zero
+            var centerWeightedSum = SIMD3<Float>.zero
+
+            var head = 0
+            while head < queue.count {
+                let curr = queue[head]
+                head += 1
+                patchFaces.append(curr)
+                let a = faceAreas[curr]
+                areaSum += a
+                normalWeightedSum += faceNormals[curr] * a
+                centerWeightedSum += faceCenters[curr] * a
+
+                for nb in faceAdj[curr] where !visited[nb] {
+                    guard simd_dot(faceNormals[nb], seedN) >= cosThreshold else { continue }
+                    let dist = abs(simd_dot(faceCenters[nb] - seedC, seedN))
+                    if dist <= maxPlaneDist {
+                        visited[nb] = true
+                        queue.append(nb)
+                    }
+                }
+            }
+
+            // Require significant continuous planar patch so fine curved details stay untouched
+            guard patchFaces.count >= 16, areaSum >= 0.03 else { continue }
+            let nLen = simd_length(normalWeightedSum)
+            guard nLen > 1e-6 else { continue }
+            let planeN = normalWeightedSum / nLen
+            let planeC = centerWeightedSum / areaSum
+
+            var patchVertFaceCounts: [Int: Int] = [:]
+            for fi in patchFaces {
+                let tri = mesh.triangles[fi]
+                patchVertFaceCounts[Int(tri.x), default: 0] += 1
+                patchVertFaceCounts[Int(tri.y), default: 0] += 1
+                patchVertFaceCounts[Int(tri.z), default: 0] += 1
+            }
+
+            let clampedStrength = simd_clamp(strength, 0, 1)
+            for (vi, pFaceCount) in patchVertFaceCounts {
+                let isInterior = (pFaceCount == vertexTotalFaces[vi])
+                let w = isInterior ? clampedStrength : (clampedStrength * 0.35)
+                let pos = mesh.vertices[vi]
+                let signedDist = simd_dot(pos - planeC, planeN)
+                if abs(signedDist) <= maxPlaneDist * 1.4 {
+                    mesh.vertices[vi] = pos - planeN * (signedDist * w)
+                }
+            }
+            flatCount += 1
+        }
+        return flatCount
+    }
+
+    private static func bilateralSmoothLowCurvature(
+        _ mesh: inout ScanMesh,
+        iterations: Int,
+        detailPreservation: Float
+    ) {
+        let vCount = mesh.vertices.count
+        guard vCount > 0, !mesh.triangles.isEmpty else { return }
+
+        var neighbors = [Set<UInt32>](repeating: [], count: vCount)
+        for tri in mesh.triangles {
+            neighbors[Int(tri.x)].insert(tri.y); neighbors[Int(tri.x)].insert(tri.z)
+            neighbors[Int(tri.y)].insert(tri.x); neighbors[Int(tri.y)].insert(tri.z)
+            neighbors[Int(tri.z)].insert(tri.x); neighbors[Int(tri.z)].insert(tri.y)
+        }
+        let adj = neighbors.map { $0.map { Int($0) } }
+        let normalCosCutoff: Float = 0.72 + simd_clamp(detailPreservation, 0, 1) * 0.16
+
+        for _ in 0..<iterations {
+            var nextPos = mesh.vertices
+            for vi in 0..<vCount {
+                let ring = adj[vi]
+                guard ring.count >= 3 else { continue }
+                let n = mesh.normals[vi]
+                let p = mesh.vertices[vi]
+
+                var smoothAvg = SIMD3<Float>.zero
+                var count = 0
+                var sharpEdgeCount = 0
+                for nb in ring {
+                    if simd_dot(n, mesh.normals[nb]) >= normalCosCutoff {
+                        smoothAvg += mesh.vertices[nb]
+                        count += 1
+                    } else {
+                        sharpEdgeCount += 1
+                    }
+                }
+                // Protect corners and high-detail edges from rounding
+                guard sharpEdgeCount == 0, count >= 3 else { continue }
+                smoothAvg /= Float(count)
+                // Only project displacement along normal direction so features don't shrink sideways
+                let normalOffset = simd_dot(smoothAvg - p, n)
+                nextPos[vi] = p + n * (normalOffset * 0.40)
+            }
+            mesh.vertices = nextPos
+            mesh.recomputeVertexNormals()
+        }
     }
 }

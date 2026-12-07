@@ -131,7 +131,6 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         let camOff = cameraFeedHidden
         let palette = nightPalette
         let covTex = coverageMaskTex ?? fallbackZeroCoverageTex
-        let pts = pointVertices
         let mesh = meshVertices
         let trail = cameraTrail
         let hCenter = haloCenter

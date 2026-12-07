@@ -261,7 +261,6 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         let tsdf = capture.tsdfVolume
         let grid = capture.voxelGrid
         let currentMode = capture.scanMode
-        let maxDepthRange = capture.maxDepthMeters
         let darkFlag = capture.isDarkScan
         capture.lock.unlock()
 
@@ -363,7 +362,6 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         let alreadyBusy = capture.isProcessingFrame
         let currentlyRecording = capture.recordingFlag
         let currentMode = capture.scanMode
-        let maxDepthRange = capture.maxDepthMeters
         let darkFlag = capture.isDarkScan
         let activeHeal = capture.healRegion
         let prevPos = capture.lastCameraPosition

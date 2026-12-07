@@ -8,6 +8,7 @@ struct SimplifyEditorView: View {
 
     let metadata: ScanMetadata
     let pointCloud: PointCloudData
+    let baseTexture: UIImage?
     let onSaved: (ScanMetadata, ScanMesh, UIImage?) -> Void
 
     @State private var baseMesh: ScanMesh
@@ -30,6 +31,7 @@ struct SimplifyEditorView: View {
     ) {
         self.metadata = metadata
         self.pointCloud = pointCloud
+        self.baseTexture = textureImage
         self.onSaved = onSaved
         _baseMesh = State(initialValue: currentMesh)
         _previewMesh = State(initialValue: currentMesh)
@@ -44,7 +46,7 @@ struct SimplifyEditorView: View {
                         mesh: showBefore ? baseMesh : previewMesh,
                         pointCloud: pointCloud,
                         renderMode: renderMode,
-                        textureImage: showBefore ? store.loadTextureImage(for: metadata.id) : previewTexture
+                        textureImage: showBefore ? baseTexture : previewTexture
                     )
                     .frame(height: 295)
 

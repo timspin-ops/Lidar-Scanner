@@ -13,8 +13,8 @@ enum ViewerNavigationMode: String, CaseIterable, Identifiable {
 @MainActor
 final class ViewerCameraController: ObservableObject {
     @Published var mode: ViewerNavigationMode = .orbit
-    fileprivate var resetHandler: (() -> Void)?
-    fileprivate var moveHandler: ((Float, Float, Float) -> Void)?
+    fileprivate var resetHandler: (@MainActor () -> Void)?
+    fileprivate var moveHandler: (@MainActor (Float, Float, Float) -> Void)?
 
     func resetView() {
         resetHandler?()
@@ -180,6 +180,7 @@ struct SceneKitModelView: UIViewRepresentable {
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject {
         weak var scnView: SCNView?
         weak var controller: ViewerCameraController?

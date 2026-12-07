@@ -72,9 +72,11 @@ enum ModelExporter {
         scene.rootNode.addChildNode(node)
 
         // Force SceneKit to prepare the geometry/material graph before archiving to USDZ
-        let offscreen = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
-        offscreen.scene = scene
-        _ = offscreen.prepare(node, shouldAbortBlock: nil)
+        if let dev = MTLCreateSystemDefaultDevice() {
+            let offscreen = SCNRenderer(device: dev, options: nil)
+            offscreen.scene = scene
+            _ = offscreen.prepare(node, shouldAbortBlock: nil)
+        }
 
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)

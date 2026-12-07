@@ -252,17 +252,19 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
 
-        capture.lock.lock()
-        let anchors = Array(capture.latestMeshAnchors.values)
-        let capturedKeyframes = capture.keyframes
-        let capturedImages = capture.keyframeJPEGData
-        let capturedDepths = capture.keyframeDepthData
-        let anchorPos = capture.targetAnchor
-        let tsdf = capture.tsdfVolume
-        let grid = capture.voxelGrid
-        let currentMode = capture.scanMode
-        let darkFlag = capture.isDarkScan
-        capture.lock.unlock()
+        let (anchors, capturedKeyframes, capturedImages, capturedDepths, anchorPos, tsdf, grid, currentMode, darkFlag) = capture.lock.withLock {
+            (
+                Array(capture.latestMeshAnchors.values),
+                capture.keyframes,
+                capture.keyframeJPEGData,
+                capture.keyframeDepthData,
+                capture.targetAnchor,
+                capture.tsdfVolume,
+                capture.voxelGrid,
+                capture.scanMode,
+                capture.isDarkScan
+            )
+        }
 
         let cov = coaching.overallCoverage
 
@@ -362,6 +364,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         let alreadyBusy = capture.isProcessingFrame
         let currentlyRecording = capture.recordingFlag
         let currentMode = capture.scanMode
+        let maxDepthRange = capture.maxDepthMeters
         let darkFlag = capture.isDarkScan
         let activeHeal = capture.healRegion
         let prevPos = capture.lastCameraPosition

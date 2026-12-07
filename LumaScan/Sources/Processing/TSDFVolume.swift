@@ -134,6 +134,11 @@ final class SparseTSDFVolume: @unchecked Sendable {
         maxDepth: Float,
         pixelStride: Int,
         healRegion: HealRegion? = nil,
+        focusCenter: SIMD3<Float>? = nil,
+        focusRadius: Float? = nil,
+        foregroundMaxDepth: Float? = nil,
+        enableFreeSpaceCarving: Bool = false,
+        strictEdgeFilter: Bool = false,
         captureColor: Bool = true
     ) -> Int {
         CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
@@ -174,6 +179,8 @@ final class SparseTSDFVolume: @unchecked Sendable {
         )
         let stepSize = max(0.002, voxelSize * 0.85)
         let healRadSq = healRegion.map { ($0.radius * 1.15) * ($0.radius * 1.15) }
+        let focusRadSq = (focusCenter != nil && focusRadius != nil) ? (focusRadius! * focusRadius!) : nil
+        let effectiveMaxDepth = foregroundMaxDepth.map { min(maxDepth, $0) } ?? maxDepth
 
         lock.lock()
         defer { lock.unlock() }
@@ -194,14 +201,14 @@ final class SparseTSDFVolume: @unchecked Sendable {
                 guard confLevel >= 1 else { continue }
 
                 let z = depthRow[dx]
-                guard z.isFinite, z > 0.16, z < maxDepth else { continue }
+                guard z.isFinite, z > 0.16, z < effectiveMaxDepth else { continue }
 
                 // Flying-pixel depth discontinuity filter (clean silhouettes, zero trailing webs)
                 let zL = depthRow[dx - 1]
                 let zR = depthRow[dx + 1]
                 let zU = depthUp[dx]
                 let zD = depthDn[dx]
-                let maxJump = max(0.06, z * 0.055)
+                let maxJump = strictEdgeFilter ? max(0.028, z * 0.035) : max(0.06, z * 0.055)
                 if abs(z - zL) > maxJump || abs(z - zR) > maxJump || abs(z - zU) > maxJump || abs(z - zD) > maxJump {
                     continue
                 }
@@ -214,6 +221,11 @@ final class SparseTSDFVolume: @unchecked Sendable {
 
                 if let region = healRegion, let rSq = healRadSq {
                     if simd_length_squared(worldSurface - region.center) > rSq {
+                        continue
+                    }
+                }
+                if let fc = focusCenter, let fSq = focusRadSq {
+                    if simd_length_squared(worldSurface - fc) > fSq {
                         continue
                     }
                 }
@@ -240,6 +252,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
                     color: col,
                     rayWeight: confWeight,
                     stepSize: stepSize,
+                    enableFreeSpaceCarving: enableFreeSpaceCarving,
                     lastKey: &lastKey,
                     lastBlock: &lastBlock
                 )
@@ -258,7 +271,9 @@ final class SparseTSDFVolume: @unchecked Sendable {
         cameraTransform: simd_float4x4,
         intrinsics: simd_float3x3,
         color: SIMD3<Float> = SIMD3<Float>(0.8, 0.82, 0.86),
-        maxDepth: Float = 5.0
+        maxDepth: Float = 5.0,
+        focusCenter: SIMD3<Float>? = nil,
+        focusRadius: Float? = nil
     ) -> Int {
         guard width > 0, height > 0, depths.count == width * height else { return 0 }
         let fx = intrinsics.columns.0.x
@@ -272,6 +287,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
             cameraTransform.columns.3.z
         )
         let stepSize = max(0.002, voxelSize * 0.85)
+        let focusRadSq = (focusCenter != nil && focusRadius != nil) ? (focusRadius! * focusRadius!) : nil
 
         lock.lock()
         defer { lock.unlock() }
@@ -288,6 +304,11 @@ final class SparseTSDFVolume: @unchecked Sendable {
                 let yCam = -((Float(dy) - cy) * z / fy)
                 let world4 = cameraTransform * SIMD4<Float>(xCam, yCam, -z, 1.0)
                 let worldSurface = SIMD3<Float>(world4.x, world4.y, world4.z)
+                if let fc = focusCenter, let fSq = focusRadSq {
+                    if simd_length_squared(worldSurface - fc) > fSq {
+                        continue
+                    }
+                }
                 if integrateRayUnsafe(
                     camPos: camPos,
                     worldSurface: worldSurface,
@@ -526,7 +547,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
         let axis: UInt8 // 0 = +X, 1 = +Y, 2 = +Z
     }
 
-    func extractMesh(minWeight: Float = 1.4, applyTaubinSmoothing: Bool = true) -> ScanMesh {
+    func extractMesh(minWeight: Float = 1.4, minViews: Int = 1, applyTaubinSmoothing: Bool = true) -> ScanMesh {
         lock.lock()
         let snapshot = blocks
         lock.unlock()
@@ -627,6 +648,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
                             maxCornerWeight = max(maxCornerWeight, sample.weight)
                         }
                         guard allObserved, maxCornerWeight >= minCellWeight else { continue }
+                        if minViews > 1 && cornerViews.nonzeroBitCount < minViews { continue }
 
                         var cubeIndex = 0
                         for c in 0..<8 {
@@ -720,6 +742,7 @@ final class SparseTSDFVolume: @unchecked Sendable {
         color: SIMD3<Float>,
         rayWeight: Float,
         stepSize: Float,
+        enableFreeSpaceCarving: Bool = false,
         lastKey: inout BlockKey?,
         lastBlock: inout TSDFBlock?
     ) -> Bool {
@@ -815,6 +838,31 @@ final class SparseTSDFVolume: @unchecked Sendable {
                 stampLattice(vx: vx, vy: vy, vz: vz - 1, weight: neighborW)
             }
             t += stepSize
+        }
+
+        // Gently carve existing voxels seen along clear free-space in front of the surface
+        if enableFreeSpaceCarving && tStart > 0.22 {
+            let carveEnd = tStart - voxelSize * 1.1
+            let carveStart = max(0.16, dist - truncationDistance * 3.2)
+            let carveStep = max(voxelSize * 1.6, (carveEnd - carveStart) / 3.0)
+            let carveW = rayWeight * 0.18
+            var ct = carveStart
+            while ct < carveEnd {
+                let p = camPos + dir * ct
+                let vx = Int32((p.x / voxelSize).rounded())
+                let vy = Int32((p.y / voxelSize).rounded())
+                let vz = Int32((p.z / voxelSize).rounded())
+                let bk = BlockKey(x: floorDiv(vx, blockSpan), y: floorDiv(vy, blockSpan), z: floorDiv(vz, blockSpan))
+                if let blk = blocks[bk] {
+                    let idx = positiveMod(vx, blockSpan) + 8 * (positiveMod(vy, blockSpan) + 8 * positiveMod(vz, blockSpan))
+                    let prevW = blk.weight[idx]
+                    if prevW > 0.05 {
+                        blk.tsdf[idx] = (blk.tsdf[idx] * prevW + carveW) / (prevW + carveW)
+                        blk.weight[idx] = min(64.0, prevW + carveW)
+                    }
+                }
+                ct += carveStep
+            }
         }
         return hitAny
     }

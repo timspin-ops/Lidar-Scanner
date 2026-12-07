@@ -65,23 +65,33 @@ enum ObjectIsolator {
 
         for (faceIdx, tri) in m.triangles.enumerated() {
             let cls = faceIdx < m.faceClassifications.count ? m.faceClassifications[faceIdx] : 0
-            if options.removeFloor && cls == MeshSemanticClass.floor.rawValue { continue }
-            if options.removeWalls && (cls == MeshSemanticClass.wall.rawValue || cls == MeshSemanticClass.window.rawValue || cls == MeshSemanticClass.door.rawValue) {
-                continue
-            }
-            if options.removeCeiling && cls == MeshSemanticClass.ceiling.rawValue { continue }
-            if options.removeTable && cls == MeshSemanticClass.table.rawValue { continue }
-
             let v0 = m.vertices[Int(tri.x)]
             let v1 = m.vertices[Int(tri.y)]
             let v2 = m.vertices[Int(tri.z)]
             let centroid = (v0 + v1 + v2) / 3.0
+            let e1 = v1 - v0
+            let e2 = v2 - v0
+            let crossN = simd_cross(e1, e2)
+            let lenN = simd_length(crossN)
+            let faceNormal = lenN > 1e-8 ? (crossN / lenN) : SIMD3<Float>(0, 1, 0)
 
-            if let cutY, options.removeFloor {
-                // Keep triangles above the floor plane; also guard against stray flat triangles right on the plane
-                let e1 = v1 - v0
-                let e2 = v2 - v0
-                let faceNormal = simd_normalize(simd_cross(e1, e2))
+            var protectAsVerticalSubject = false
+            if let anchor = targetAnchor {
+                let dx = centroid.x - anchor.x
+                let dz = centroid.z - anchor.z
+                if (dx * dx + dz * dz) <= (0.22 * 0.22) && abs(faceNormal.y) < 0.65 {
+                    protectAsVerticalSubject = true
+                }
+            }
+
+            if options.removeFloor && cls == MeshSemanticClass.floor.rawValue && !protectAsVerticalSubject { continue }
+            if options.removeWalls && (cls == MeshSemanticClass.wall.rawValue || cls == MeshSemanticClass.window.rawValue || cls == MeshSemanticClass.door.rawValue) {
+                continue
+            }
+            if options.removeCeiling && cls == MeshSemanticClass.ceiling.rawValue { continue }
+            if options.removeTable && cls == MeshSemanticClass.table.rawValue && !protectAsVerticalSubject { continue }
+
+            if let cutY, options.removeFloor, !protectAsVerticalSubject {
                 let isHorizontal = abs(faceNormal.y) > 0.80
                 if centroid.y < cutY && (isHorizontal || centroid.y < cutY - 0.015) {
                     continue
@@ -104,16 +114,55 @@ enum ObjectIsolator {
             return IsolationResult(mesh: m, removedTriangleCount: 0, detectedSupportPlaneY: supportPlaneY)
         }
 
-        // 4. Connected-component clustering to isolate the primary subject & strip floating artifacts
+        // 4. Compact surviving vertices while tracking original indices for Vision foreground scores
+        var remap = Array(repeating: UInt32.max, count: m.vertices.count)
+        var compactedVerts: [SIMD3<Float>] = []
+        var compactedNorms: [SIMD3<Float>] = []
+        var compactedCols: [SIMD3<Float>] = []
+        var compactedUVs: [SIMD2<Float>] = []
+        var compactedConf: [Float] = []
+        var compactedHealed: [Bool] = []
+        var survivingOrigVerts: [Int] = []
+        var compactedTris: [SIMD3<UInt32>] = []
+        var compactedClasses: [UInt8] = []
+        let keepUVs = m.hasUVs
+
+        func compactIndex(_ old: UInt32) -> UInt32? {
+            let idx = Int(old)
+            guard idx >= 0, idx < m.vertices.count else { return nil }
+            if remap[idx] == UInt32.max {
+                let next = UInt32(compactedVerts.count)
+                remap[idx] = next
+                compactedVerts.append(m.vertices[idx])
+                compactedNorms.append(m.normals[idx])
+                compactedCols.append(m.colors[idx])
+                if keepUVs { compactedUVs.append(m.uvs[idx]) }
+                compactedConf.append(m.vertexConfidences[idx])
+                compactedHealed.append(m.vertexIsHealed[idx])
+                survivingOrigVerts.append(idx)
+            }
+            return remap[idx]
+        }
+
+        for (i, tri) in survivingTriangles.enumerated() {
+            guard let a = compactIndex(tri.x),
+                  let b = compactIndex(tri.y),
+                  let c = compactIndex(tri.z),
+                  a != b, b != c, a != c else { continue }
+            compactedTris.append(SIMD3<UInt32>(a, b, c))
+            compactedClasses.append(survivingClasses[i])
+        }
+
         var filteredMesh = ScanMesh(
-            vertices: m.vertices,
-            normals: m.normals,
-            colors: m.colors,
-            triangles: survivingTriangles,
-            faceClassifications: survivingClasses,
-            vertexConfidences: m.vertexConfidences,
-            vertexIsHealed: m.vertexIsHealed
-        ).compacted()
+            vertices: compactedVerts,
+            normals: compactedNorms,
+            colors: compactedCols,
+            uvs: compactedUVs,
+            triangles: compactedTris,
+            faceClassifications: compactedClasses,
+            vertexConfidences: compactedConf,
+            vertexIsHealed: compactedHealed
+        )
 
         if options.keepLargestComponentOnly || options.minComponentTriangles > 1 {
             filteredMesh = filterComponents(
@@ -122,7 +171,7 @@ enum ObjectIsolator {
                 minTriangles: options.minComponentTriangles,
                 targetAnchor: targetAnchor,
                 foregroundScores: foregroundScores,
-                originalVertices: m.vertices
+                origVertexIndices: survivingOrigVerts
             )
         }
 
@@ -297,7 +346,7 @@ enum ObjectIsolator {
         minTriangles: Int,
         targetAnchor: SIMD3<Float>?,
         foregroundScores: [Float]?,
-        originalVertices: [SIMD3<Float>]
+        origVertexIndices: [Int]
     ) -> ScanMesh {
         let triCount = mesh.triangles.count
         guard triCount > 0 else { return mesh }
@@ -349,24 +398,35 @@ enum ObjectIsolator {
                     centroidSum += mesh.vertices[Int(tri.x)]
                 }
                 let compCenter = centroidSum / Float(comp.count)
-                let sizeScore = Float(comp.count)
-                var anchorBonus: Float = 1.0
-                if let anchor = targetAnchor {
-                    let dist = simd_distance(compCenter, anchor)
-                    anchorBonus = 1.0 / (0.35 + dist)
-                }
+
                 var fgBonus: Float = 1.0
-                if let fg = foregroundScores, !fg.isEmpty, originalVertices.count == fg.count {
-                    // Approximate using original vertex count if unchanged, else skip
-                    if mesh.vertices.count == fg.count {
-                        var sum: Float = 0
-                        for t in comp {
-                            sum += fg[Int(mesh.triangles[t].x)]
+                if let fg = foregroundScores, !fg.isEmpty {
+                    var sum: Float = 0
+                    var hits = 0
+                    for t in comp {
+                        let vi = Int(mesh.triangles[t].x)
+                        if vi < origVertexIndices.count {
+                            let origIdx = origVertexIndices[vi]
+                            if origIdx < fg.count {
+                                sum += fg[origIdx]
+                                hits += 1
+                            }
                         }
-                        fgBonus = 0.5 + (sum / Float(comp.count))
+                    }
+                    if hits > 0 {
+                        let fgAvg = sum / Float(hits)
+                        fgBonus = 0.25 + fgAvg * 1.5
                     }
                 }
-                return (comp, sizeScore * anchorBonus * fgBonus)
+
+                if let anchor = targetAnchor {
+                    let dist = simd_distance(compCenter, anchor)
+                    let anchorBonus = exp(-dist * 3.5)
+                    let sizeFactor = log2(Float(comp.count) + 2.0)
+                    return (comp, sizeFactor * anchorBonus * fgBonus)
+                } else {
+                    return (comp, Float(comp.count) * fgBonus)
+                }
             }
 
             let best = scoredComponents.max(by: { $0.score < $1.score })?.comp ?? components[0]

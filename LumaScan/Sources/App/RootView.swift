@@ -1,15 +1,9 @@
 import SwiftUI
 
-enum ActiveCaptureFlow: Identifiable {
-    case scanner(ScanMode)
-    case processing(CapturedScanPayload)
-
-    var id: String {
-        switch self {
-        case .scanner(let mode): return "scanner-\(mode.rawValue)"
-        case .processing: return "processing"
-        }
-    }
+struct ActiveCaptureSession: Identifiable {
+    let id = UUID()
+    let mode: ScanMode
+    let useStudioObjectCapture: Bool
 }
 
 struct RootView: View {
@@ -17,7 +11,7 @@ struct RootView: View {
     @EnvironmentObject private var preferences: ScanPreferences
 
     @State private var selectedScan: ScanMetadata?
-    @State private var activeFlow: ActiveCaptureFlow?
+    @State private var activeSession: ActiveCaptureSession?
     @State private var showSplash = true
 
     var body: some View {
@@ -25,7 +19,10 @@ struct RootView: View {
             NavigationStack {
                 ScanLibraryView(
                     onStartScan: { mode in
-                        activeFlow = .scanner(mode)
+                        let useStudio = (mode == .object)
+                            && (preferences.objectEngine == .studioPhotogrammetry)
+                            && StudioObjectCaptureSupport.isSupported
+                        activeSession = ActiveCaptureSession(mode: mode, useStudioObjectCapture: useStudio)
                     },
                     onOpenScan: { meta in
                         selectedScan = meta
@@ -35,33 +32,20 @@ struct RootView: View {
                     ScanDetailView(initialMetadata: meta)
                 }
             }
-            .fullScreenCover(item: $activeFlow) { flow in
-                switch flow {
-                case .scanner(let mode):
-                    ScannerView(
-                        initialMode: mode,
-                        onFinish: { payload in
-                            activeFlow = .processing(payload)
-                        },
-                        onCancel: {
-                            activeFlow = nil
-                        }
-                    )
-                    .environmentObject(preferences)
-                case .processing(let payload):
-                    ProcessingView(
-                        payload: payload,
-                        onComplete: { savedMeta in
-                            activeFlow = nil
-                            selectedScan = savedMeta
-                        },
-                        onCancel: {
-                            activeFlow = nil
-                        }
-                    )
-                    .environmentObject(store)
-                    .environmentObject(preferences)
-                }
+            .fullScreenCover(item: $activeSession) { session in
+                CaptureSessionFlowView(
+                    initialMode: session.mode,
+                    useStudioObjectCapture: session.useStudioObjectCapture,
+                    onComplete: { savedMeta in
+                        activeSession = nil
+                        selectedScan = savedMeta
+                    },
+                    onCancel: {
+                        activeSession = nil
+                    }
+                )
+                .environmentObject(store)
+                .environmentObject(preferences)
             }
 
             if showSplash {
@@ -73,6 +57,82 @@ struct RootView: View {
                 .transition(.opacity)
                 .zIndex(10)
             }
+        }
+    }
+}
+
+private enum CaptureStage {
+    case objectCapture
+    case objectProcessing(ObjectCaptureOutput)
+    case lidarScanner(ScanMode)
+    case lidarProcessing(CapturedScanPayload)
+}
+
+private struct CaptureSessionFlowView: View {
+    @EnvironmentObject private var store: ScanStore
+    @EnvironmentObject private var preferences: ScanPreferences
+
+    let initialMode: ScanMode
+    let onComplete: (ScanMetadata) -> Void
+    let onCancel: () -> Void
+
+    @State private var stage: CaptureStage
+
+    init(
+        initialMode: ScanMode,
+        useStudioObjectCapture: Bool,
+        onComplete: @escaping (ScanMetadata) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.initialMode = initialMode
+        self.onComplete = onComplete
+        self.onCancel = onCancel
+        if useStudioObjectCapture {
+            _stage = State(initialValue: .objectCapture)
+        } else {
+            _stage = State(initialValue: .lidarScanner(initialMode))
+        }
+    }
+
+    var body: some View {
+        switch stage {
+        case .objectCapture:
+            ObjectCaptureScannerView(
+                onCaptured: { output in
+                    stage = .objectProcessing(output)
+                },
+                onCancel: onCancel,
+                onSwitchToFastLiDAR: {
+                    stage = .lidarScanner(.object)
+                }
+            )
+
+        case .objectProcessing(let output):
+            ObjectCaptureProcessingView(
+                output: output,
+                onComplete: onComplete,
+                onCancel: onCancel
+            )
+            .environmentObject(store)
+
+        case .lidarScanner(let mode):
+            ScannerView(
+                initialMode: mode,
+                onFinish: { payload in
+                    stage = .lidarProcessing(payload)
+                },
+                onCancel: onCancel
+            )
+            .environmentObject(preferences)
+
+        case .lidarProcessing(let payload):
+            ProcessingView(
+                payload: payload,
+                onComplete: onComplete,
+                onCancel: onCancel
+            )
+            .environmentObject(store)
+            .environmentObject(preferences)
         }
     }
 }

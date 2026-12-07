@@ -127,6 +127,8 @@ struct ScanMetadata: Codable, Identifiable, Equatable {
     var hasWorldMap: Bool
     var hasTextureAtlas: Bool?
     var isDarkScan: Bool?
+    var hasNativeUSDZ: Bool? = nil
+    var captureEngine: String? = nil
 
     var dimensionsMeters: SIMD3<Float> {
         SIMD3<Float>(
@@ -139,6 +141,25 @@ struct ScanMetadata: Codable, Identifiable, Equatable {
     var formattedDimensions: String {
         let d = dimensionsMeters * 100.0
         return String(format: "%.0f × %.0f × %.0f cm", d.x, d.y, d.z)
+    }
+}
+
+struct DetectedPlane: Codable, Equatable {
+    let center: SIMD3<Float>
+    let normal: SIMD3<Float>
+    let extent: SIMD2<Float>
+    let classification: UInt8
+    /// Column-major 4x4 plane transform in world coordinates.
+    let transformMatrix: [Float]
+
+    var simdTransform: simd_float4x4 {
+        guard transformMatrix.count == 16 else { return matrix_identity_float4x4 }
+        return simd_float4x4(
+            SIMD4<Float>(transformMatrix[0], transformMatrix[1], transformMatrix[2], transformMatrix[3]),
+            SIMD4<Float>(transformMatrix[4], transformMatrix[5], transformMatrix[6], transformMatrix[7]),
+            SIMD4<Float>(transformMatrix[8], transformMatrix[9], transformMatrix[10], transformMatrix[11]),
+            SIMD4<Float>(transformMatrix[12], transformMatrix[13], transformMatrix[14], transformMatrix[15])
+        )
     }
 }
 

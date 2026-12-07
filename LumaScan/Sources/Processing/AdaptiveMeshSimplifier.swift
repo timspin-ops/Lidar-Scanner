@@ -467,7 +467,8 @@ enum AdaptiveMeshSimplifier {
         )
     }
 
-    private static func flattenPlanarRegions(_ mesh: inout ScanMesh, strength: Float) -> Int {
+    @discardableResult
+    static func flattenPlanarRegions(_ mesh: inout ScanMesh, strength: Float) -> Int {
         let tCount = mesh.triangles.count
         let vCount = mesh.vertices.count
         guard tCount >= 18, vCount >= 12 else { return 0 }
@@ -502,8 +503,8 @@ enum AdaptiveMeshSimplifier {
             }
         }
 
-        let cosThreshold: Float = 0.92 // ~23 deg max surface ripple tolerance inside a flat region
-        let maxPlaneDist: Float = 0.032
+        let cosThreshold: Float = 0.965 // ~15 deg tolerance protects curved objects from flattening
+        let maxPlaneDist: Float = 0.018
         var visited = Array(repeating: false, count: tCount)
         var flatCount = 0
 
@@ -545,8 +546,8 @@ enum AdaptiveMeshSimplifier {
                 }
             }
 
-            // Require significant continuous planar patch so fine curved details stay untouched
-            guard patchFaces.count >= 16, areaSum >= 0.03 else { continue }
+            // Require real architectural plane extent (>= 0.12 m^2) so curved mugs/faces stay untouched
+            guard patchFaces.count >= 16, areaSum >= 0.12 else { continue }
             let nLen = simd_length(normalWeightedSum)
             guard nLen > 1e-6 else { continue }
             let planeN = normalWeightedSum / nLen
@@ -559,6 +560,15 @@ enum AdaptiveMeshSimplifier {
                 patchVertFaceCounts[Int(tri.y), default: 0] += 1
                 patchVertFaceCounts[Int(tri.z), default: 0] += 1
             }
+
+            // RMS planarity gate: skip any patch with real 3D curvature (e.g. cylinder/mug/face)
+            var sumSqDist: Float = 0
+            for vi in patchVertFaceCounts.keys {
+                let d = simd_dot(mesh.vertices[vi] - planeC, planeN)
+                sumSqDist += d * d
+            }
+            let rmsDist = sqrt(sumSqDist / Float(max(1, patchVertFaceCounts.count)))
+            guard rmsDist <= 0.012 else { continue }
 
             let clampedStrength = simd_clamp(strength, 0, 1)
             for (vi, pFaceCount) in patchVertFaceCounts {
@@ -573,6 +583,71 @@ enum AdaptiveMeshSimplifier {
             flatCount += 1
         }
         return flatCount
+    }
+
+    @discardableResult
+    static func snapArchitecturalPlanes(
+        _ mesh: inout ScanMesh,
+        planes: [DetectedPlane],
+        strength: Float = 0.85
+    ) -> Int {
+        guard !mesh.isEmpty, !planes.isEmpty else { return 0 }
+        mesh.ensureConsistentAttributes()
+        if mesh.normals.count != mesh.vertices.count {
+            mesh.recomputeVertexNormals()
+        }
+
+        let archClasses: Set<UInt8> = [
+            MeshSemanticClass.wall.rawValue,
+            MeshSemanticClass.floor.rawValue,
+            MeshSemanticClass.ceiling.rawValue,
+            MeshSemanticClass.table.rawValue,
+            MeshSemanticClass.seat.rawValue,
+            MeshSemanticClass.door.rawValue,
+            MeshSemanticClass.window.rawValue
+        ]
+
+        let clampedStrength = simd_clamp(strength, 0, 1)
+        let maxSnapDist: Float = 0.024
+        var snappedPlanes = 0
+
+        for plane in planes {
+            let area = plane.extent.x * plane.extent.y
+            guard archClasses.contains(plane.classification) || area >= 0.20 else { continue }
+            let nLen = simd_length(plane.normal)
+            guard nLen > 1e-5 else { continue }
+            let planeN = plane.normal / nLen
+
+            let t = plane.simdTransform
+            let rawX = SIMD3<Float>(t.columns.0.x, t.columns.0.y, t.columns.0.z)
+            let rawZ = SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
+            let axisX = simd_length(rawX) > 1e-5 ? simd_normalize(rawX) : SIMD3<Float>(1, 0, 0)
+            let axisZ = simd_length(rawZ) > 1e-5 ? simd_normalize(rawZ) : SIMD3<Float>(0, 0, 1)
+            let halfW = plane.extent.x * 0.5 + 0.15
+            let halfH = plane.extent.y * 0.5 + 0.15
+
+            var snappedVerts = 0
+            for i in 0..<mesh.vertices.count {
+                guard abs(simd_dot(mesh.normals[i], planeN)) >= 0.94 else { continue }
+                let rel = mesh.vertices[i] - plane.center
+                let signedDist = simd_dot(rel, planeN)
+                guard abs(signedDist) <= maxSnapDist else { continue }
+                let lx = simd_dot(rel, axisX)
+                let lz = simd_dot(rel, axisZ)
+                guard abs(lx) <= halfW && abs(lz) <= halfH else { continue }
+
+                mesh.vertices[i] -= planeN * (signedDist * clampedStrength)
+                snappedVerts += 1
+            }
+            if snappedVerts >= 8 {
+                snappedPlanes += 1
+            }
+        }
+
+        if snappedPlanes > 0 {
+            mesh.recomputeVertexNormals()
+        }
+        return snappedPlanes
     }
 
     private static func bilateralSmoothLowCurvature(

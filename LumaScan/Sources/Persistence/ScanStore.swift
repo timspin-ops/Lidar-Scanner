@@ -116,6 +116,72 @@ final class ScanStore: ObservableObject {
         loadAllScans()
     }
 
+    func nativeUSDZURL(for scanID: UUID) -> URL? {
+        let url = scanDirectory(for: scanID).appendingPathComponent("model.usdz")
+        return fileManager.fileExists(atPath: url.path) ? url : nil
+    }
+
+    @discardableResult
+    func savePhotogrammetryScan(
+        scanID: UUID,
+        name: String,
+        usdzSourceURL: URL,
+        mesh: ScanMesh,
+        thumbnailData: Data?,
+        textureData: Data?
+    ) throws -> ScanMetadata {
+        let dir = scanDirectory(for: scanID)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let destUSDZ = dir.appendingPathComponent("model.usdz")
+        if fileManager.fileExists(atPath: destUSDZ.path) {
+            try fileManager.removeItem(at: destUSDZ)
+        }
+        try fileManager.copyItem(at: usdzSourceURL, to: destUSDZ)
+
+        let meshData = mesh.encodeBinary()
+        try meshData.write(to: dir.appendingPathComponent("mesh.bin"), options: .atomic)
+        try meshData.write(to: dir.appendingPathComponent("original_mesh.bin"), options: .atomic)
+        try PointCloudData().encodeBinary().write(to: dir.appendingPathComponent("pointcloud.bin"), options: .atomic)
+        try encoder.encode([KeyframeRecord]()).write(to: dir.appendingPathComponent("keyframes.json"), options: .atomic)
+
+        if let textureData {
+            try textureData.write(to: dir.appendingPathComponent("texture.jpg"), options: .atomic)
+        }
+        if let thumbnailData {
+            try thumbnailData.write(to: dir.appendingPathComponent("thumbnail.jpg"), options: .atomic)
+        }
+
+        let bounds = mesh.boundingBox()
+        let now = Date()
+        let meta = ScanMetadata(
+            id: scanID,
+            name: name,
+            createdAt: now,
+            updatedAt: now,
+            mode: .object,
+            vertexCount: mesh.vertices.count,
+            triangleCount: mesh.triangles.count,
+            pointCount: mesh.vertices.count,
+            coverageScore: 1.0,
+            boundingBoxMin: bounds.min,
+            boundingBoxMax: bounds.max,
+            targetAnchorPosition: mesh.isEmpty ? nil : mesh.centroid(),
+            isIsolated: true,
+            hasHealedCuts: true,
+            healPassCount: 0,
+            hasWorldMap: false,
+            hasTextureAtlas: textureData != nil,
+            isDarkScan: false,
+            hasNativeUSDZ: true,
+            captureEngine: "Studio 3D"
+        )
+
+        try encoder.encode(meta).write(to: dir.appendingPathComponent("metadata.json"), options: .atomic)
+        loadAllScans()
+        return meta
+    }
+
     func updateMesh(
         for scanID: UUID,
         mesh: ScanMesh,
@@ -180,6 +246,12 @@ final class ScanStore: ObservableObject {
         if let thumbnailData {
             try thumbnailData.write(to: dir.appendingPathComponent("thumbnail.jpg"), options: .atomic)
         }
+
+        let nativeUSDZ = dir.appendingPathComponent("model.usdz")
+        if fileManager.fileExists(atPath: nativeUSDZ.path) {
+            try? fileManager.removeItem(at: nativeUSDZ)
+        }
+        meta.hasNativeUSDZ = false
 
         let bounds = mesh.boundingBox()
         meta.updatedAt = Date()

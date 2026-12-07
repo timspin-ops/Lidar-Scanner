@@ -466,12 +466,12 @@ final class GeometryProcessingTests: XCTestCase {
     func testPlanarFlattenAndSimplifyCleansWobblyWallWhilePreservingDetail() {
         var verts: [SIMD3<Float>] = []
         var tris: [SIMD3<UInt32>] = []
-        let cols = 10
+        let cols = 15
         for j in 0..<cols {
             for i in 0..<cols {
                 let x = Float(i) * 0.10
                 let z = Float(j) * 0.10
-                let isSpire = (i == 8 && j == 5)
+                let isSpire = (i == 12 && j == 7)
                 let ripple = (i > 0 && i < cols - 1 && j > 0 && j < cols - 1)
                     ? sin(Float(i) * 1.9 + Float(j) * 2.3) * 0.009
                     : 0.0
@@ -493,7 +493,7 @@ final class GeometryProcessingTests: XCTestCase {
         mesh.ensureConsistentAttributes()
 
         let origWallAbsY = mesh.vertices
-            .filter { $0.x > 0.15 && $0.x < 0.55 && $0.z > 0.15 && $0.z < 0.75 }
+            .filter { $0.x > 0.15 && $0.x < 0.85 && $0.z > 0.15 && $0.z < 1.15 }
             .map { abs($0.y) }
         let origMeanRipple = origWallAbsY.reduce(0, +) / Float(max(1, origWallAbsY.count))
 
@@ -510,12 +510,216 @@ final class GeometryProcessingTests: XCTestCase {
         XCTAssertLessThan(cleaned.triangles.count, mesh.triangles.count, "Should simplify flat surface triangles")
 
         let newWallAbsY = cleaned.vertices
-            .filter { $0.x > 0.15 && $0.x < 0.55 && $0.z > 0.15 && $0.z < 0.75 }
+            .filter { $0.x > 0.15 && $0.x < 0.85 && $0.z > 0.15 && $0.z < 1.15 }
             .map { abs($0.y) }
         let newMeanRipple = newWallAbsY.reduce(0, +) / Float(max(1, newWallAbsY.count))
         XCTAssertLessThan(newMeanRipple, origMeanRipple * 0.45, "Flattened wall should have substantially less ripple")
 
         let maxPeakY = cleaned.vertices.map(\.y).max() ?? 0
         XCTAssertGreaterThan(maxPeakY, 0.20, "High-curvature spire detail must be preserved")
+    }
+
+    func testObjectFocusVolumeRejectsDistantRoomBackground() {
+        let tsdf = SparseTSDFVolume(voxelSize: 0.02, truncationMultiplier: 2.2)
+        let w = 24, h = 24
+        let fx: Float = 24, fy: Float = 24
+        let intrinsics = simd_float3x3(
+            SIMD3<Float>(fx, 0, 0),
+            SIMD3<Float>(0, fy, 0),
+            SIMD3<Float>(Float(w) * 0.5, Float(h) * 0.5, 1)
+        )
+        let camToWorld = simd_float4x4(
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(0, 0, 0.5, 1)
+        )
+        // Left half sees centered mug at z = 0.5m (world z = 0), right half sees distant wall at z = 2.6m (world z = -2.1)
+        var depths = [Float](repeating: 0, count: w * h)
+        for dy in 0..<h {
+            for dx in 0..<w {
+                depths[dy * w + dx] = dx < w / 2 ? 0.50 : 2.60
+            }
+        }
+
+        let center = SIMD3<Float>(0, 0, 0)
+        tsdf.integrateSyntheticDepthMap(depths: depths, width: w, height: h, cameraTransform: camToWorld, intrinsics: intrinsics, focusCenter: center, focusRadius: 0.55)
+        tsdf.integrateSyntheticDepthMap(depths: depths, width: w, height: h, cameraTransform: camToWorld, intrinsics: intrinsics, focusCenter: center, focusRadius: 0.55)
+
+        let mesh = tsdf.extractMesh(minWeight: 1.0, applyTaubinSmoothing: false)
+        XCTAssertFalse(mesh.isEmpty, "Centered object surface inside focus radius must be reconstructed")
+        let minZ = mesh.vertices.map(\.z).min() ?? 0
+        XCTAssertGreaterThan(minZ, -0.70, "Distant room wall beyond focusRadius must be rejected")
+    }
+
+    func testCurvedCylinderIsProtectedFromPlanarFlattening() {
+        var verts: [SIMD3<Float>] = []
+        var tris: [SIMD3<UInt32>] = []
+        let segs = 24
+        let rings = 8
+        let radius: Float = 0.045
+        for r in 0..<rings {
+            let y = Float(r) * 0.015
+            for s in 0..<segs {
+                let a = (Float(s) / Float(segs)) * Float.pi * 2.0
+                verts.append(SIMD3<Float>(cos(a) * radius, y, sin(a) * radius))
+            }
+        }
+        for r in 0..<(rings - 1) {
+            for s in 0..<segs {
+                let nextS = (s + 1) % segs
+                let a = UInt32(r * segs + s)
+                let b = UInt32(r * segs + nextS)
+                let c = UInt32((r + 1) * segs + s)
+                let d = UInt32((r + 1) * segs + nextS)
+                tris.append(SIMD3<UInt32>(a, c, b))
+                tris.append(SIMD3<UInt32>(b, c, d))
+            }
+        }
+        var mug = ScanMesh(vertices: verts, triangles: tris)
+        mug.ensureConsistentAttributes()
+
+        var opts = SimplifyOptions()
+        opts.flattenPlanarSurfaces = true
+        opts.flattenStrength = 0.95
+        opts.targetReductionRatio = 0.25
+        opts.detailPreservation = 0.85
+
+        let (cleaned, report) = AdaptiveMeshSimplifier.cleanAndSimplify(mug, options: opts)
+        XCTAssertEqual(report.flatRegionsFlattened, 0, "Curved small mug must NOT trigger planar wall flattening")
+        let meanR = cleaned.vertices.reduce(Float(0)) { $0 + hypot($1.x, $1.z) } / Float(max(1, cleaned.vertices.count))
+        XCTAssertEqual(meanR, radius, accuracy: 0.008, "Curved mug radius must remain intact")
+    }
+
+    func testObjectIsolatorKeepsCenteredSmallObjectOverGiantDistantWall() {
+        var verts: [SIMD3<Float>] = []
+        var tris: [SIMD3<UInt32>] = []
+        var classes: [UInt8] = []
+
+        // Giant distant background cluster (450+ triangles at x = 1.8m, marked unclassified so only scoring distinguishes it)
+        let wallCols = 16
+        let wallBase = UInt32(verts.count)
+        for j in 0..<wallCols {
+            for i in 0..<wallCols {
+                verts.append(SIMD3<Float>(1.8, Float(j) * 0.12, Float(i) * 0.12 - 0.8))
+            }
+        }
+        for j in 0..<(wallCols - 1) {
+            for i in 0..<(wallCols - 1) {
+                let a = wallBase + UInt32(j * wallCols + i)
+                let b = wallBase + UInt32(j * wallCols + i + 1)
+                let c = wallBase + UInt32((j + 1) * wallCols + i)
+                let d = wallBase + UInt32((j + 1) * wallCols + i + 1)
+                tris.append(SIMD3<UInt32>(a, c, b))
+                tris.append(SIMD3<UInt32>(b, c, d))
+                classes.append(MeshSemanticClass.none.rawValue)
+                classes.append(MeshSemanticClass.none.rawValue)
+            }
+        }
+
+        // Small centered object near targetAnchor = (0, 0.45, 0) with 32 triangles
+        let objBase = UInt32(verts.count)
+        for k in 0..<16 {
+            let a = (Float(k) / 16.0) * Float.pi * 2.0
+            verts.append(SIMD3<Float>(cos(a) * 0.05, 0.40, sin(a) * 0.05))
+            verts.append(SIMD3<Float>(cos(a) * 0.05, 0.50, sin(a) * 0.05))
+        }
+        for k in 0..<16 {
+            let nk = (k + 1) % 16
+            let b0 = objBase + UInt32(k * 2)
+            let t0 = b0 + 1
+            let b1 = objBase + UInt32(nk * 2)
+            let t1 = b1 + 1
+            tris.append(SIMD3<UInt32>(b0, t0, b1))
+            tris.append(SIMD3<UInt32>(b1, t0, t1))
+            classes.append(MeshSemanticClass.none.rawValue)
+            classes.append(MeshSemanticClass.none.rawValue)
+        }
+
+        var mesh = ScanMesh(vertices: verts, triangles: tris, faceClassifications: classes)
+        mesh.ensureConsistentAttributes()
+
+        var opts = IsolationOptions()
+        opts.removeFloor = false
+        opts.removeWalls = false
+        opts.useVisionSubjectDetection = false
+        opts.keepLargestComponentOnly = true
+        opts.minComponentTriangles = 12
+
+        let isolated = ObjectIsolator.isolate(mesh: mesh, options: opts, targetAnchor: SIMD3<Float>(0, 0.45, 0))
+        XCTAssertEqual(isolated.mesh.triangles.count, 32, "Centered object should win over huge distant background cluster")
+        let maxX = isolated.mesh.vertices.map(\.x).max() ?? 0
+        XCTAssertLessThan(maxX, 0.25, "Distant wall at x=1.8m must not be kept as primary object")
+    }
+
+    func testArchitecturalPlaneSnapFlattensDetectedWall() {
+        var verts: [SIMD3<Float>] = []
+        var tris: [SIMD3<UInt32>] = []
+        let cols = 14
+        for j in 0..<cols {
+            for i in 0..<cols {
+                let x = Float(i) * 0.12
+                let y = Float(j) * 0.12
+                let z = sin(Float(i) * 1.4 + Float(j) * 1.7) * 0.015
+                verts.append(SIMD3<Float>(x, y, z))
+            }
+        }
+        for j in 0..<(cols - 1) {
+            for i in 0..<(cols - 1) {
+                let a = UInt32(j * cols + i)
+                let b = UInt32(j * cols + i + 1)
+                let c = UInt32((j + 1) * cols + i)
+                let d = UInt32((j + 1) * cols + i + 1)
+                tris.append(SIMD3<UInt32>(a, c, b))
+                tris.append(SIMD3<UInt32>(b, c, d))
+            }
+        }
+        var mesh = ScanMesh(vertices: verts, triangles: tris)
+        mesh.ensureConsistentAttributes()
+        let beforeMeanZ = mesh.vertices.map { abs($0.z) }.reduce(0, +) / Float(mesh.vertices.count)
+
+        let planeTransform = simd_float4x4(
+            SIMD4<Float>(1, 0, 0, 0),
+            SIMD4<Float>(0, 0, 1, 0),
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(0.78, 0.78, 0, 1)
+        )
+        let wallPlane = DetectedPlane(
+            center: SIMD3<Float>(0.78, 0.78, 0),
+            normal: SIMD3<Float>(0, 0, 1),
+            extent: SIMD2<Float>(1.8, 1.8),
+            classification: MeshSemanticClass.wall.rawValue,
+            transformMatrix: KeyframeRecord.flatten(planeTransform)
+        )
+
+        let snapped = AdaptiveMeshSimplifier.snapArchitecturalPlanes(&mesh, planes: [wallPlane], strength: 0.90)
+        XCTAssertEqual(snapped, 1)
+        let afterMeanZ = mesh.vertices.map { abs($0.z) }.reduce(0, +) / Float(mesh.vertices.count)
+        XCTAssertLessThan(afterMeanZ, beforeMeanZ * 0.35, "Detected architectural wall plane should flatten wobbly wall noise")
+    }
+
+    @MainActor
+    func testScanStoreSaveIdempotentByID() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("LumaStoreIdempotentTests_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let storeDir = tmp.appendingPathComponent("Store", isDirectory: true)
+        let store = ScanStore(baseDirectory: storeDir)
+        let dummyUSDZ = tmp.appendingPathComponent("source.usdz")
+        try Data([0x50, 0x4B, 0x03, 0x04]).write(to: dummyUSDZ)
+
+        var mesh = ScanMesh(
+            vertices: [SIMD3<Float>(0, 0, 0), SIMD3<Float>(0.1, 0, 0), SIMD3<Float>(0, 0.1, 0)],
+            triangles: [SIMD3<UInt32>(0, 1, 2)]
+        )
+        mesh.ensureConsistentAttributes()
+
+        let fixedID = UUID()
+        _ = try store.savePhotogrammetryScan(scanID: fixedID, name: "Mug", usdzSourceURL: dummyUSDZ, mesh: mesh, thumbnailData: nil, textureData: nil)
+        _ = try store.savePhotogrammetryScan(scanID: fixedID, name: "Mug", usdzSourceURL: dummyUSDZ, mesh: mesh, thumbnailData: nil, textureData: nil)
+
+        XCTAssertEqual(store.scans.count, 1, "Saving with the same scanID must not duplicate cards in the library")
+        XCTAssertNotNil(store.nativeUSDZURL(for: fixedID))
     }
 }

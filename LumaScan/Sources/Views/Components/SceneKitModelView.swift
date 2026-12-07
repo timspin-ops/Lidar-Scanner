@@ -30,6 +30,7 @@ struct SceneKitModelView: UIViewRepresentable {
     let pointCloud: PointCloudData
     let renderMode: ScanViewRenderMode
     var textureImage: UIImage? = nil
+    var sourceUSDZURL: URL? = nil
     var healSphere: HealRegion? = nil
     var hotspotSuggestions: [HealRegion] = []
     var cameraController: ViewerCameraController? = nil
@@ -124,16 +125,47 @@ struct SceneKitModelView: UIViewRepresentable {
         let container = SCNNode()
         container.name = "modelContainer"
 
-        let center = mesh.isEmpty ? SIMD3<Float>.zero : mesh.centroid()
-        let contentNode: SCNNode
-        if renderMode == .pointCloud && !pointCloud.isEmpty {
-            contentNode = MeshTexturer.makePointCloudNode(cloud: pointCloud)
-        } else {
-            contentNode = MeshTexturer.makeSceneKitNode(mesh: mesh, renderMode: renderMode, textureImage: textureImage)
+        var usedNativeUSDZ = false
+        if renderMode == .textured,
+           healSphere == nil,
+           hotspotSuggestions.isEmpty,
+           let usdzURL = sourceUSDZURL,
+           let usdzScene = try? SCNScene(url: usdzURL, options: nil),
+           !usdzScene.rootNode.childNodes.isEmpty {
+            let holder = SCNNode()
+            holder.name = "interactiveTarget"
+            for child in usdzScene.rootNode.childNodes {
+                holder.addChildNode(child)
+            }
+            let (bMin, bMax) = holder.boundingBox
+            let minF = SIMD3<Float>(bMin.x, bMin.y, bMin.z)
+            let maxF = SIMD3<Float>(bMax.x, bMax.y, bMax.z)
+            let extent = simd_length(maxF - minF)
+            if extent.isFinite && extent > 1e-4 {
+                let mid = (minF + maxF) * 0.5
+                container.position = SCNVector3(-mid.x, -mid.y, -mid.z)
+                container.addChildNode(holder)
+                coord.defaultExtent = max(0.35, extent)
+                if !coord.hasFramedCamera {
+                    coord.resetToDefaultCamera()
+                    coord.hasFramedCamera = true
+                }
+                usedNativeUSDZ = true
+            }
         }
-        contentNode.name = "interactiveTarget"
-        container.position = SCNVector3(-center.x, -center.y, -center.z)
-        container.addChildNode(contentNode)
+
+        if !usedNativeUSDZ {
+            let center = mesh.isEmpty ? SIMD3<Float>.zero : mesh.centroid()
+            let contentNode: SCNNode
+            if renderMode == .pointCloud && !pointCloud.isEmpty {
+                contentNode = MeshTexturer.makePointCloudNode(cloud: pointCloud)
+            } else {
+                contentNode = MeshTexturer.makeSceneKitNode(mesh: mesh, renderMode: renderMode, textureImage: textureImage)
+            }
+            contentNode.name = "interactiveTarget"
+            container.position = SCNVector3(-center.x, -center.y, -center.z)
+            container.addChildNode(contentNode)
+        }
 
         for spot in hotspotSuggestions {
             let pin = SCNSphere(radius: 0.014)
@@ -170,7 +202,7 @@ struct SceneKitModelView: UIViewRepresentable {
 
         scene.rootNode.addChildNode(container)
 
-        if !mesh.isEmpty {
+        if !usedNativeUSDZ && !mesh.isEmpty {
             let bounds = mesh.boundingBox()
             coord.defaultExtent = max(0.35, simd_length(bounds.max - bounds.min))
             if !coord.hasFramedCamera {

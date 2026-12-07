@@ -6,6 +6,7 @@ import simd
 import UIKit
 
 struct CapturedScanPayload {
+    let scanID: UUID
     let mode: ScanMode
     let isDarkScan: Bool
     let rawMesh: ScanMesh
@@ -13,6 +14,7 @@ struct CapturedScanPayload {
     let keyframes: [KeyframeRecord]
     let keyframeImages: [UUID: Data]
     let keyframeDepths: [UUID: Data]
+    let detectedPlanes: [DetectedPlane]
     let worldMap: ARWorldMap?
     let targetAnchorPosition: SIMD3<Float>?
     let coverageScore: Float
@@ -48,6 +50,7 @@ private final class CaptureState: @unchecked Sendable {
     var keyframeJPEGData: [UUID: Data] = [:]
     var keyframeDepthData: [UUID: Data] = [:]
     var latestMeshAnchors: [UUID: ARMeshAnchor] = [:]
+    var latestPlaneAnchors: [UUID: ARPlaneAnchor] = [:]
     var lastOverlayRefreshTime: TimeInterval = 0
     var lastMaskRefreshTime: TimeInterval = 0
 }
@@ -152,7 +155,12 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         capture.maxKeyframes = maxKFs
         capture.isDarkScan = isDarkScan
         capture.healRegion = healRegion
-        capture.tsdfVolume = SparseTSDFVolume(voxelSize: voxelSize, maxBlocks: mode == .space ? 18_000 : 14_000)
+        let truncMult: Float = (mode == .object || healRegion != nil) ? 2.2 : 3.0
+        capture.tsdfVolume = SparseTSDFVolume(
+            voxelSize: voxelSize,
+            truncationMultiplier: truncMult,
+            maxBlocks: mode == .space ? 18_000 : 14_000
+        )
         capture.voxelGrid = SpatialVoxelGrid(voxelSize: voxelSize)
         capture.isProcessingFrame = false
         capture.recordingFlag = false
@@ -170,6 +178,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         capture.keyframeJPEGData.removeAll()
         capture.keyframeDepthData.removeAll()
         capture.latestMeshAnchors.removeAll()
+        capture.latestPlaneAnchors.removeAll()
         capture.lastOverlayRefreshTime = 0
         capture.lastMaskRefreshTime = 0
         capture.lock.unlock()
@@ -252,9 +261,10 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
 
-        let (anchors, capturedKeyframes, capturedImages, capturedDepths, anchorPos, tsdf, grid, currentMode, darkFlag) = capture.lock.withLock {
+        let (anchors, planeAnchors, capturedKeyframes, capturedImages, capturedDepths, anchorPos, tsdf, grid, currentMode, darkFlag, activeHeal) = capture.lock.withLock {
             (
                 Array(capture.latestMeshAnchors.values),
+                Array(capture.latestPlaneAnchors.values),
                 capture.keyframes,
                 capture.keyframeJPEGData,
                 capture.keyframeDepthData,
@@ -262,22 +272,55 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 capture.tsdfVolume,
                 capture.voxelGrid,
                 capture.scanMode,
-                capture.isDarkScan
+                capture.isDarkScan,
+                capture.healRegion
             )
         }
 
         let cov = coaching.overallCoverage
 
         return await Task.detached(priority: .userInitiated) {
-            var mesh = tsdf.extractMesh(minWeight: 1.35, applyTaubinSmoothing: true)
+            var mesh: ScanMesh
+            if currentMode == .object && activeHeal == nil && capturedKeyframes.count >= 6 {
+                let multiViewMesh = tsdf.extractMesh(minWeight: 1.8, minViews: 2, applyTaubinSmoothing: true)
+                mesh = multiViewMesh.triangles.count >= 80
+                    ? multiViewMesh
+                    : tsdf.extractMesh(minWeight: 1.35, minViews: 1, applyTaubinSmoothing: true)
+            } else {
+                mesh = tsdf.extractMesh(minWeight: 1.35, minViews: 1, applyTaubinSmoothing: true)
+            }
             if mesh.triangles.count < 60 && !anchors.isEmpty {
                 mesh = MeshBuilder.buildWeldedMesh(from: anchors, voxelGrid: grid)
             }
             if !anchors.isEmpty && !mesh.isEmpty {
                 Self.transferAnchorClassifications(to: &mesh, from: anchors)
             }
+            let planes: [DetectedPlane] = planeAnchors.map { anchor in
+                let t = anchor.transform
+                let c4 = t * SIMD4<Float>(anchor.center.x, anchor.center.y, anchor.center.z, 1.0)
+                let normal = simd_normalize(SIMD3<Float>(t.columns.1.x, t.columns.1.y, t.columns.1.z))
+                let clsRaw: UInt8
+                switch anchor.classification {
+                case .wall: clsRaw = MeshSemanticClass.wall.rawValue
+                case .floor: clsRaw = MeshSemanticClass.floor.rawValue
+                case .ceiling: clsRaw = MeshSemanticClass.ceiling.rawValue
+                case .table: clsRaw = MeshSemanticClass.table.rawValue
+                case .seat: clsRaw = MeshSemanticClass.seat.rawValue
+                case .window: clsRaw = MeshSemanticClass.window.rawValue
+                case .door: clsRaw = MeshSemanticClass.door.rawValue
+                default: clsRaw = MeshSemanticClass.none.rawValue
+                }
+                return DetectedPlane(
+                    center: SIMD3<Float>(c4.x, c4.y, c4.z),
+                    normal: normal,
+                    extent: SIMD2<Float>(anchor.planeExtent.width, anchor.planeExtent.height),
+                    classification: clsRaw,
+                    transformMatrix: KeyframeRecord.flatten(t)
+                )
+            }
             let cloud = grid.extractPointCloud(minObservations: 1, applyOutlierFilter: true)
             return CapturedScanPayload(
+                scanID: UUID(),
                 mode: currentMode,
                 isDarkScan: darkFlag,
                 rawMesh: mesh,
@@ -285,6 +328,7 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                 keyframes: capturedKeyframes,
                 keyframeImages: capturedImages,
                 keyframeDepths: capturedDepths,
+                detectedPlanes: planes,
                 worldMap: worldMap,
                 targetAnchorPosition: anchorPos,
                 coverageScore: cov
@@ -337,14 +381,30 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         guard !classMap.isEmpty else { return }
         var newClasses = [UInt8](repeating: 0, count: mesh.triangles.count)
         for (fi, tri) in mesh.triangles.enumerated() {
-            let cPos = (mesh.vertices[Int(tri.x)] + mesh.vertices[Int(tri.y)] + mesh.vertices[Int(tri.z)]) / 3.0
+            let v0 = mesh.vertices[Int(tri.x)]
+            let v1 = mesh.vertices[Int(tri.y)]
+            let v2 = mesh.vertices[Int(tri.z)]
+            let cPos = (v0 + v1 + v2) / 3.0
+            let crossN = simd_cross(v1 - v0, v2 - v0)
+            let len = simd_length(crossN)
+            let faceNormal = len > 1e-7 ? (crossN / len) : SIMD3<Float>(0, 1, 0)
             let ck = CellKey(
                 x: Int32(floor(cPos.x / cellSize)),
                 y: Int32(floor(cPos.y / cellSize)),
                 z: Int32(floor(cPos.z / cellSize))
             )
             if let cls = classMap[ck] {
-                newClasses[fi] = cls
+                if cls == MeshSemanticClass.floor.rawValue || cls == MeshSemanticClass.ceiling.rawValue || cls == MeshSemanticClass.table.rawValue {
+                    if abs(faceNormal.y) > 0.78 {
+                        newClasses[fi] = cls
+                    }
+                } else if cls == MeshSemanticClass.wall.rawValue || cls == MeshSemanticClass.door.rawValue || cls == MeshSemanticClass.window.rawValue {
+                    if abs(faceNormal.y) < 0.30 {
+                        newClasses[fi] = cls
+                    }
+                } else {
+                    newClasses[fi] = cls
+                }
             }
         }
         mesh.faceClassifications = newClasses
@@ -417,10 +477,18 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
             let canCapture = currentlyRecording && trackingNormal && (activeHeal == nil || relocalized)
             var didLockKeyframe = false
 
+            let focusMode = (currentMode == .object && activeHeal == nil)
+            let focusCenter: SIMD3<Float>? = focusMode ? anchorPoint : nil
+            let focusRadius: Float? = (focusMode && anchorPoint != nil) ? 0.55 : nil
+            let fgMaxDepth: Float? = focusMode ? centerDepth.map { min(maxDepthRange, $0 + 0.32) } : nil
+
             if canCapture {
                 let rayStride = activeHeal != nil ? 2 : (currentMode == .object ? 2 : 3)
                 var integratedRays = 0
-                if let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
+                let depthData = focusMode
+                    ? (frame.sceneDepth ?? frame.smoothedSceneDepth)
+                    : (frame.smoothedSceneDepth ?? frame.sceneDepth)
+                if let depthData {
                     integratedRays = tsdf.integrateDepthFrame(
                         depthBuffer: depthData.depthMap,
                         confidenceBuffer: depthData.confidenceMap,
@@ -432,11 +500,25 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
                         maxDepth: maxDepthRange,
                         pixelStride: rayStride,
                         healRegion: activeHeal,
+                        focusCenter: focusCenter,
+                        focusRadius: focusRadius,
+                        foregroundMaxDepth: fgMaxDepth,
+                        enableFreeSpaceCarving: focusMode,
+                        strictEdgeFilter: focusMode || activeHeal != nil,
                         captureColor: !darkFlag
                     )
                 }
 
-                self.ingestPointCloudSamples(frame: frame, mode: currentMode, healRegion: activeHeal, grid: grid, darkMode: darkFlag)
+                self.ingestPointCloudSamples(
+                    frame: frame,
+                    mode: currentMode,
+                    healRegion: activeHeal,
+                    focusCenter: focusCenter,
+                    focusRadius: focusRadius,
+                    foregroundMaxDepth: fgMaxDepth,
+                    grid: grid,
+                    darkMode: darkFlag
+                )
                 if !darkFlag {
                     didLockKeyframe = self.maybeCaptureKeyframe(
                         frame: frame,
@@ -642,25 +724,31 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
 
     nonisolated func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
         let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
-        guard !meshAnchors.isEmpty else { return }
+        let planeAnchors = anchors.compactMap { $0 as? ARPlaneAnchor }
+        guard !meshAnchors.isEmpty || !planeAnchors.isEmpty else { return }
         capture.lock.lock()
         for a in meshAnchors { capture.latestMeshAnchors[a.identifier] = a }
+        for p in planeAnchors { capture.latestPlaneAnchors[p.identifier] = p }
         capture.lock.unlock()
     }
 
     nonisolated func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
         let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
-        guard !meshAnchors.isEmpty else { return }
+        let planeAnchors = anchors.compactMap { $0 as? ARPlaneAnchor }
+        guard !meshAnchors.isEmpty || !planeAnchors.isEmpty else { return }
         capture.lock.lock()
         for a in meshAnchors { capture.latestMeshAnchors[a.identifier] = a }
+        for p in planeAnchors { capture.latestPlaneAnchors[p.identifier] = p }
         capture.lock.unlock()
     }
 
     nonisolated func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
         let meshIDs = anchors.compactMap { ($0 as? ARMeshAnchor)?.identifier }
-        guard !meshIDs.isEmpty else { return }
+        let planeIDs = anchors.compactMap { ($0 as? ARPlaneAnchor)?.identifier }
+        guard !meshIDs.isEmpty || !planeIDs.isEmpty else { return }
         capture.lock.lock()
         for id in meshIDs { capture.latestMeshAnchors.removeValue(forKey: id) }
+        for id in planeIDs { capture.latestPlaneAnchors.removeValue(forKey: id) }
         capture.lock.unlock()
     }
 
@@ -700,6 +788,9 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         frame: ARFrame,
         mode: ScanMode,
         healRegion: HealRegion?,
+        focusCenter: SIMD3<Float>? = nil,
+        focusRadius: Float? = nil,
+        foregroundMaxDepth: Float? = nil,
         grid: SpatialVoxelGrid,
         darkMode: Bool
     ) {
@@ -747,9 +838,10 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
         let cy = intr.columns.2.y * scaleY
 
         let camToWorld = frame.camera.transform
-        let maxRange = mode.maxDepthMeters
+        let maxRange = foregroundMaxDepth.map { min(mode.maxDepthMeters, $0) } ?? mode.maxDepthMeters
         let step = healRegion != nil ? 3 : 4
         let healRadiusSq = healRegion.map { ($0.radius * 1.15) * ($0.radius * 1.15) }
+        let focusRadiusSq = (focusCenter != nil && focusRadius != nil) ? (focusRadius! * focusRadius!) : nil
 
         for dy in stride(from: 4, to: dHeight - 4, by: step) {
             let depthRow = depthBase.advanced(by: dy * dStride).assumingMemoryBound(to: Float32.self)
@@ -768,6 +860,11 @@ final class LiDARScanManager: NSObject, ObservableObject, ARSessionDelegate {
 
                 if let region = healRegion, let rSq = healRadiusSq {
                     if simd_length_squared(worldPos - region.center) > rSq {
+                        continue
+                    }
+                }
+                if let fc = focusCenter, let fSq = focusRadiusSq {
+                    if simd_length_squared(worldPos - fc) > fSq {
                         continue
                     }
                 }

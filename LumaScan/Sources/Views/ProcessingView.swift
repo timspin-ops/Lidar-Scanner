@@ -10,6 +10,7 @@ struct ProcessingView: View {
 
     @State private var currentStep = 0
     @State private var errorMessage: String?
+    @State private var hasStarted = false
 
     private var stepLabels: [String] {
         [
@@ -100,6 +101,9 @@ struct ProcessingView: View {
     }
 
     private func runPipeline() async {
+        guard !hasStarted else { return }
+        hasStarted = true
+
         do {
             currentStep = 0
             let rawMesh = payload.rawMesh
@@ -107,21 +111,29 @@ struct ProcessingView: View {
             let keyframes = payload.keyframes
             let kfImagesData = payload.keyframeImages
             let kfDepthsData = payload.keyframeDepths
+            let planes = payload.detectedPlanes
             let mode = payload.mode
             let isDark = payload.isDarkScan
 
-            // 1. Complexity-adaptive QEM simplification (respects user's Detail Preset from Dashboard)
+            // 1. Snap architectural room planes + flatten walls/floors + complexity-adaptive QEM simplification
             currentStep = 1
             let targetMaxTris = preferences.detailPreset.targetMaxTriangles
             let maxError = preferences.detailPreset.maxGeometricError
             let adaptedMesh: ScanMesh = await Task.detached(priority: .userInitiated) {
-                AdaptiveMeshSimplifier.simplify(
-                    rawMesh,
+                var prepared = rawMesh
+                if mode == .space && !prepared.isEmpty {
+                    AdaptiveMeshSimplifier.snapArchitecturalPlanes(&prepared, planes: planes, strength: 0.85)
+                    AdaptiveMeshSimplifier.flattenPlanarRegions(&prepared, strength: 0.72)
+                    prepared.recomputeVertexNormals()
+                }
+                return AdaptiveMeshSimplifier.simplify(
+                    prepared,
                     targetMaxTriangles: targetMaxTris,
                     maxGeometricError: maxError,
                     preserveBoundary: false
                 )
             }.value
+            guard !Task.isCancelled else { return }
 
             // 2. Decode keyframes & compact keyframe depth maps for occlusion testing
             currentStep = 2
@@ -172,7 +184,7 @@ struct ProcessingView: View {
             }
 
             let metadata = ScanMetadata(
-                id: UUID(),
+                id: payload.scanID,
                 name: "\(prefix) \(now.formatted(date: .omitted, time: .shortened))",
                 createdAt: now,
                 updatedAt: now,
@@ -189,9 +201,12 @@ struct ProcessingView: View {
                 healPassCount: 0,
                 hasWorldMap: payload.worldMap != nil,
                 hasTextureAtlas: baked.textureJPEG != nil,
-                isDarkScan: isDark
+                isDarkScan: isDark,
+                hasNativeUSDZ: false,
+                captureEngine: mode == .object ? "Fast LiDAR" : "LiDAR TSDF"
             )
 
+            guard !Task.isCancelled else { return }
             try store.saveNewScan(
                 metadata: metadata,
                 mesh: baked.mesh,

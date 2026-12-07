@@ -223,7 +223,7 @@ struct ScanLibraryView: View {
                                 Text(m.shortLabel)
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                             }
-                            Text(m == .night ? "Camera Off" : "\(Int((preferences.voxelSize(for: m) * 1000).rounded()))mm TSDF")
+                            Text(subtitleForMode(m))
                                 .font(.system(size: 9, design: .monospaced))
                                 .opacity(0.75)
                         }
@@ -233,6 +233,29 @@ struct ScanLibraryView: View {
                         .background(active ? Color.white : Color(red: 0.11, green: 0.11, blue: 0.13))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
+                }
+            }
+
+            if preferences.defaultMode == .object {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("OBJECT ENGINE")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.6))
+                        Spacer()
+                        Picker("Object Engine", selection: $preferences.objectEngine) {
+                            ForEach(ObjectCaptureEngine.allCases) { engine in
+                                Text(engine.rawValue).tag(engine)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 215)
+                    }
+                    Text(preferences.objectEngine == .studioPhotogrammetry
+                         ? "Auto-detects object box & removes room background (Apple Studio 3D)"
+                         : "Instant center-focused LiDAR for faces, hands & quick scans")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.5))
                 }
             }
 
@@ -459,6 +482,17 @@ struct ScanLibraryView: View {
         }
     }
 
+    private func subtitleForMode(_ mode: ScanMode) -> String {
+        switch mode {
+        case .object:
+            return preferences.objectEngine == .studioPhotogrammetry ? "Studio 3D" : "\(Int((preferences.voxelSize(for: .object) * 1000).rounded()))mm LiDAR"
+        case .space:
+            return "\(Int((preferences.voxelSize(for: .space) * 1000).rounded()))mm TSDF"
+        case .night:
+            return "Camera Off"
+        }
+    }
+
     private func launch(mode: ScanMode) {
         if LiDARScanManager.isLiDARAvailable || mode == .night {
             onStartScan(mode)
@@ -497,6 +531,9 @@ private struct ScanCardView: View {
                 HStack {
                     HStack(spacing: 4) {
                         tagPill(metadata.mode.shortLabel)
+                        if metadata.hasNativeUSDZ == true {
+                            tagPill("3D STUDIO")
+                        }
                         if metadata.hasTextureAtlas == true {
                             tagPill("UV")
                         }

@@ -11,9 +11,9 @@ enum DetailPreset: String, CaseIterable, Identifiable {
 
     var objectVoxelSize: Float {
         switch self {
-        case .fast: return 0.011
-        case .balanced: return 0.008
-        case .ultra: return 0.006
+        case .fast: return 0.008
+        case .balanced: return 0.006
+        case .ultra: return 0.005
         }
     }
 
@@ -78,12 +78,22 @@ enum TextureQualityPreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum ObjectCaptureEngine: String, CaseIterable, Identifiable {
+    case studioPhotogrammetry = "Studio 3D"
+    case fastLiDAR = "Fast LiDAR"
+
+    var id: String { rawValue }
+}
+
 @MainActor
 final class ScanPreferences: ObservableObject {
     private let defaults: UserDefaults
 
     @Published var defaultMode: ScanMode {
         didSet { defaults.set(defaultMode.rawValue, forKey: Keys.defaultMode) }
+    }
+    @Published var objectEngine: ObjectCaptureEngine {
+        didSet { defaults.set(objectEngine.rawValue, forKey: Keys.objectEngine) }
     }
     @Published var detailPreset: DetailPreset {
         didSet { defaults.set(detailPreset.rawValue, forKey: Keys.detailPreset) }
@@ -106,6 +116,7 @@ final class ScanPreferences: ObservableObject {
 
     private enum Keys {
         static let defaultMode = "luma.pref.defaultMode"
+        static let objectEngine = "luma.pref.objectEngine"
         static let detailPreset = "luma.pref.detailPreset"
         static let texturePreset = "luma.pref.texturePreset"
         static let maxRangeMeters = "luma.pref.maxRangeMeters"
@@ -117,6 +128,7 @@ final class ScanPreferences: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.defaultMode = ScanMode(rawValue: defaults.string(forKey: Keys.defaultMode) ?? "") ?? .object
+        self.objectEngine = ObjectCaptureEngine(rawValue: defaults.string(forKey: Keys.objectEngine) ?? "") ?? .studioPhotogrammetry
         self.detailPreset = DetailPreset(rawValue: defaults.string(forKey: Keys.detailPreset) ?? "") ?? .balanced
         self.texturePreset = TextureQualityPreset(rawValue: defaults.string(forKey: Keys.texturePreset) ?? "") ?? .high2K
         let storedRange = defaults.object(forKey: Keys.maxRangeMeters) as? Float ?? 3.2

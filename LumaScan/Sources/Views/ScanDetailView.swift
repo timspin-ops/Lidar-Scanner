@@ -12,6 +12,7 @@ struct ScanDetailView: View {
     @State private var mesh = ScanMesh()
     @State private var pointCloud = PointCloudData()
     @State private var textureImage: UIImage?
+    @State private var nativeUSDZURL: URL?
     @State private var renderMode: ScanViewRenderMode = .textured
     @State private var showIsolateEditor = false
     @State private var showSimplifyEditor = false
@@ -48,6 +49,7 @@ struct ScanDetailView: View {
                         pointCloud: pointCloud,
                         renderMode: renderMode,
                         textureImage: textureImage,
+                        sourceUSDZURL: nativeUSDZURL,
                         cameraController: cameraController
                     )
 
@@ -192,6 +194,7 @@ struct ScanDetailView: View {
                 self.metadata = updatedMeta
                 self.mesh = updatedMesh
                 self.textureImage = updatedTex
+                self.nativeUSDZURL = nil
             }
         }
         .sheet(isPresented: $showSimplifyEditor) {
@@ -204,6 +207,7 @@ struct ScanDetailView: View {
                 self.metadata = updatedMeta
                 self.mesh = updatedMesh
                 self.textureImage = updatedTex
+                self.nativeUSDZURL = nil
             }
             .environmentObject(store)
             .environmentObject(preferences)
@@ -219,6 +223,7 @@ struct ScanDetailView: View {
                 self.mesh = updatedMesh
                 self.pointCloud = updatedCloud
                 self.textureImage = updatedTex
+                self.nativeUSDZURL = nil
             }
         }
         .confirmationDialog("Export 3D File", isPresented: $showExportSheet, titleVisibility: .visible) {
@@ -352,9 +357,14 @@ struct ScanDetailView: View {
         }
         pointCloud = store.loadPointCloud(for: metadata.id)
         textureImage = store.loadTextureImage(for: metadata.id)
+        nativeUSDZURL = store.nativeUSDZURL(for: metadata.id)
     }
 
     private func launchARQuickLook() {
+        if let native = nativeUSDZURL {
+            arPreviewURL = native
+            return
+        }
         guard !isPreparingAR else { return }
         isPreparingAR = true
         let currentMesh = mesh
@@ -385,6 +395,10 @@ struct ScanDetailView: View {
     }
 
     private func exportFile(format: ExportFormat) {
+        if format == .usdz, let native = nativeUSDZURL {
+            shareURL = native
+            return
+        }
         do {
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("LumaExports", isDirectory: true)
             let url = try ModelExporter.export(

@@ -19,7 +19,10 @@ struct SpatialSoundscapeView: View {
     var body: some View {
         ZStack {
             // Live camera feed background (world LiDAR or front TrueDepth) when toggled on
-            if engine.showCameraFeed && (engine.isLiDARSupported || (engine.mode == .expression && engine.isTrueDepthSupported)) {
+            let frontActive = engine.isTrueDepthSupported
+                && ((engine.mode == .expression && engine.expressionCameraSource == .frontTrueDepth)
+                    || (engine.mode == .dualHandTheremin && engine.useFrontTrueDepthForHands))
+            if engine.showCameraFeed && (engine.isLiDARSupported || frontActive) {
                 SoundscapeARBackground(session: engine.arSession)
                     .ignoresSafeArea()
                     .opacity(0.45)
@@ -39,8 +42,8 @@ struct SpatialSoundscapeView: View {
             GeometryReader { geo in
                 ZStack {
                     soundscapeFieldCanvas
-                    MultiTouchPerformanceOverlay { primary, secondary in
-                        engine.updateTouches(primary: primary, secondary: secondary, canvasSize: geo.size)
+                    MultiTouchPerformanceOverlay { points in
+                        engine.updateTouches(points, canvasSize: geo.size)
                     }
                 }
             }
@@ -67,7 +70,7 @@ struct SpatialSoundscapeView: View {
         .onAppear { engine.start() }
         .onDisappear { engine.stop() }
         .onChange(of: engine.mode) { _, newMode in
-            if newMode == .multiLayer || newMode == .environmentalOrchestra {
+            if newMode == .multiLayer || newMode == .environmentalOrchestra || newMode == .dualHandTheremin {
                 activeTab = .layers
             }
         }
@@ -180,10 +183,12 @@ struct SpatialSoundscapeView: View {
             context.stroke(line, with: .color(Color.white.opacity(0.06)), lineWidth: 0.7)
         }
 
+        let slotColors: [Color] = [.cyan, .purple, .mint, Color(red: 0.98, green: 0.78, blue: 0.22)]
+
         func drawHand(_ hand: TrackedHandState, label: String, color: Color) {
             guard hand.detected else { return }
             let pt = CGPoint(x: CGFloat(hand.screenPosition.x) * size.width, y: CGFloat(hand.screenPosition.y) * size.height)
-            let outerR = CGFloat(34 + hand.velocity * 18)
+            let outerR = CGFloat(32 + hand.velocity * 16)
             let outerRect = CGRect(x: pt.x - outerR, y: pt.y - outerR, width: outerR * 2, height: outerR * 2)
             context.stroke(Path(ellipseIn: outerRect), with: .color(color.opacity(0.85)), lineWidth: 2)
             let innerRect = CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20)
@@ -195,9 +200,25 @@ struct SpatialSoundscapeView: View {
             context.draw(readout, at: CGPoint(x: pt.x, y: pt.y - outerR - 12))
         }
 
-        drawHand(hands.primaryHand, label: "HAND A · PITCH", color: .cyan)
-        if engine.mode == .dualHandTheremin {
-            drawHand(hands.secondaryHand, label: "HAND B · TIMBRE", color: .orange)
+        let active = hands.hands.filter(\.detected)
+        if engine.mode == .dualHandTheremin && active.count >= 3 {
+            var arc = Path()
+            for (i, h) in active.enumerated() {
+                let p = CGPoint(x: CGFloat(h.screenPosition.x) * size.width, y: CGFloat(h.screenPosition.y) * size.height)
+                if i == 0 { arc.move(to: p) } else { arc.addLine(to: p) }
+            }
+            context.stroke(arc, with: .color(Color.white.opacity(0.28)), lineWidth: 1.5)
+
+            for (i, h) in active.prefix(4).enumerated() {
+                let chIdx = (h.slotIndex >= 0 && h.slotIndex < 4) ? h.slotIndex : i
+                let chName = engine.handChannels[chIdx].engine.shortName
+                drawHand(h, label: "CH\(chIdx + 1) \(chName)", color: slotColors[chIdx % slotColors.count])
+            }
+        } else {
+            drawHand(hands.primaryHand, label: "HAND A · PITCH", color: .cyan)
+            if engine.mode == .dualHandTheremin {
+                drawHand(hands.secondaryHand, label: "HAND B · TIMBRE", color: .orange)
+            }
         }
     }
 
@@ -237,6 +258,66 @@ struct SpatialSoundscapeView: View {
         context.fill(Path(ellipseIn: rect), with: .color(auraColor.opacity(0.18 + Double(expr.mouthOpenAmount) * 0.25)))
         context.stroke(Path(ellipseIn: rect), with: .color(auraColor.opacity(0.85)), lineWidth: 2.0)
 
+        // Glowing Body Pose Skeleton + Shoulder & Elbow Angle Readouts (Rear Person Mode)
+        let sk = expr.skeleton
+        func toPt(_ v: SIMD2<Float>?) -> CGPoint? {
+            guard let v else { return nil }
+            return CGPoint(x: CGFloat(v.x) * size.width, y: CGFloat(v.y) * size.height)
+        }
+        func drawBone(_ a: CGPoint?, _ b: CGPoint?, col: Color) {
+            guard let a, let b else { return }
+            var bone = Path()
+            bone.move(to: a)
+            bone.addLine(to: b)
+            context.stroke(bone, with: .color(col.opacity(0.85)), lineWidth: 2.6)
+        }
+        func drawJoint(_ p: CGPoint?, col: Color) {
+            guard let p else { return }
+            context.fill(Path(ellipseIn: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10)), with: .color(col))
+        }
+
+        let ls = toPt(sk.leftShoulder), le = toPt(sk.leftElbow), lw = toPt(sk.leftWrist), lh = toPt(sk.leftHip)
+        let rs = toPt(sk.rightShoulder), re = toPt(sk.rightElbow), rw = toPt(sk.rightWrist), rh = toPt(sk.rightHip)
+        let nk = toPt(sk.neck), rt = toPt(sk.root)
+
+        drawBone(nk, rt, col: .white.opacity(0.55))
+        drawBone(ls, rs, col: .cyan)
+        drawBone(lh, rh, col: .cyan.opacity(0.6))
+        drawBone(ls, lh, col: .cyan.opacity(0.5))
+        drawBone(rs, rh, col: .cyan.opacity(0.5))
+        drawBone(ls, le, col: .mint)
+        drawBone(le, lw, col: .mint)
+        drawBone(rs, re, col: Color(red: 0.98, green: 0.78, blue: 0.22))
+        drawBone(re, rw, col: Color(red: 0.98, green: 0.78, blue: 0.22))
+        for j in [ls, le, lw, rs, re, rw] { drawJoint(j, col: .white) }
+
+        if expr.poseAngles.valid {
+            if let ls {
+                let txt = Text("L \(Int(expr.poseAngles.leftArmToBodyDeg.rounded()))°")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(.mint)
+                context.draw(txt, at: CGPoint(x: ls.x - 18, y: ls.y - 14))
+            }
+            if let le {
+                let txt = Text("ELB \(Int(expr.poseAngles.leftElbowBendDeg.rounded()))°")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.85))
+                context.draw(txt, at: CGPoint(x: le.x - 18, y: le.y + 14))
+            }
+            if let rs {
+                let txt = Text("R \(Int(expr.poseAngles.rightArmToBodyDeg.rounded()))°")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(red: 0.98, green: 0.78, blue: 0.22))
+                context.draw(txt, at: CGPoint(x: rs.x + 18, y: rs.y - 14))
+            }
+            if let re {
+                let txt = Text("ELB \(Int(expr.poseAngles.rightElbowBendDeg.rounded()))°")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.85))
+                context.draw(txt, at: CGPoint(x: re.x + 18, y: re.y + 14))
+            }
+        }
+
         let moodText = Text(expr.moodLabel.uppercased())
             .font(.system(size: 11, weight: .bold, design: .monospaced))
             .foregroundColor(.white)
@@ -244,6 +325,14 @@ struct SpatialSoundscapeView: View {
     }
 
     private func drawOscilloscope(context: inout GraphicsContext, size: CGSize, samples: [Float]) {
+        // Directional swish trail banner when fast horizontal motion fires
+        if abs(engine.lastSwishDirection) > 0.1 {
+            let dirArrow = engine.lastSwishDirection > 0 ? "SWISH >>>" : "<<< SWISH"
+            let swishTxt = Text(dirArrow)
+                .font(.system(size: 10, weight: .black, design: .monospaced))
+                .foregroundColor(Color(red: 0.98, green: 0.74, blue: 0.20).opacity(0.9))
+            context.draw(swishTxt, at: CGPoint(x: size.width * (engine.lastSwishDirection > 0 ? 0.75 : 0.25), y: size.height * 0.22))
+        }
         guard samples.count > 1 else { return }
         let baseY = size.height * (consoleExpanded ? 0.44 : 0.72)
         let amp: CGFloat = 56
@@ -411,6 +500,23 @@ struct SpatialSoundscapeView: View {
 
             Spacer()
 
+            Button {
+                engine.arpeggiator.enabled.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform.and.magnifyingglass")
+                        .font(.system(size: 9, weight: .bold))
+                    Text("ARP")
+                        .font(.system(size: 9, weight: .black, design: .monospaced))
+                }
+                .foregroundStyle(engine.arpeggiator.enabled ? .black : .white.opacity(0.85))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(engine.arpeggiator.enabled ? Color.mint : Color.black.opacity(0.74))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(engine.arpeggiator.enabled ? 0 : 0.18), lineWidth: 0.6))
+            }
+
             if engine.mode == .motionSonification {
                 Picker("Style", selection: $engine.sonificationStyle) {
                     ForEach(SonificationStyle.allCases) { style in
@@ -427,6 +533,28 @@ struct SpatialSoundscapeView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 160)
+            } else if engine.mode == .dualHandTheremin {
+                HStack(spacing: 6) {
+                    Text("\(engine.handSnapshot.handCount)/4 HANDS")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.cyan)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.74))
+                        .clipShape(Capsule())
+
+                    Button {
+                        engine.useFrontTrueDepthForHands.toggle()
+                    } label: {
+                        Text(engine.useFrontTrueDepthForHands ? "TrueDepth" : "Rear LiDAR")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.cyan)
+                            .clipShape(Capsule())
+                    }
+                }
             } else {
                 HStack(spacing: 3) {
                     meterBar(value: engine.meterLeft)
@@ -629,6 +757,63 @@ struct SpatialSoundscapeView: View {
                     range: 1...5,
                     display: String(format: "%.1fx", engine.tinyMovementBoost)
                 )
+
+                Toggle("Directional Motion Swish (L ↔ R)", isOn: $engine.swishEnabled)
+                    .font(.system(size: 10, weight: .semibold))
+                    .tint(.cyan)
+                    .padding(.top, 2)
+            }
+
+            Divider().background(Color.white.opacity(0.14))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Toggle("ARPEGGIATOR + SWEEP FILTER", isOn: $engine.arpeggiator.enabled)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.mint)
+                        .tint(.mint)
+                }
+
+                if engine.arpeggiator.enabled {
+                    HStack(spacing: 8) {
+                        Picker("Pattern", selection: $engine.arpeggiator.pattern) {
+                            ForEach(ArpPattern.allCases) { pat in
+                                Text(pat.rawValue).tag(pat)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(.mint)
+
+                        Spacer()
+
+                        Picker("Arp Engine", selection: $engine.arpeggiator.engine) {
+                            ForEach(SynthEngineType.allCases) { eng in
+                                Text(eng.shortName).tag(eng)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(.cyan)
+                    }
+
+                    labeledSlider(
+                        title: "ARP TEMPO",
+                        value: $engine.arpeggiator.bpm,
+                        range: 65...170,
+                        display: "\(Int(engine.arpeggiator.bpm.rounded())) BPM"
+                    )
+                    labeledSlider(
+                        title: "FILTER SWEEP RATE",
+                        value: $engine.arpeggiator.filterSweepRateHz,
+                        range: 0.05...1.80,
+                        display: String(format: "%.2f Hz", engine.arpeggiator.filterSweepRateHz)
+                    )
+                    labeledSlider(
+                        title: "FILTER RESONANCE",
+                        value: $engine.arpeggiator.filterResonance,
+                        range: 0.10...0.85,
+                        display: "\(Int((engine.arpeggiator.filterResonance * 100).rounded()))%"
+                    )
+                }
             }
         }
     }
@@ -659,6 +844,41 @@ struct SpatialSoundscapeView: View {
                         .background(Color.white.opacity(idx == 0 ? 0.12 : 0.05))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
+                }
+            } else if engine.mode == .dualHandTheremin {
+                Text("4-HAND SWEEPING CHANNEL MIXER")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.55))
+
+                ForEach($engine.handChannels) { $ch in
+                    VStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            Toggle("", isOn: $ch.enabled)
+                                .labelsHidden()
+                                .tint(.cyan)
+                                .scaleEffect(0.8)
+
+                            Text(ch.name)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+
+                            Spacer()
+
+                            Picker("Engine", selection: $ch.engine) {
+                                ForEach(SynthEngineType.allCases) { eng in
+                                    Text(eng.shortName).tag(eng)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .tint(.cyan)
+                        }
+                        Slider(value: $ch.volume, in: 0...1)
+                            .tint(.cyan)
+                    }
+                    .padding(8)
+                    .background(Color.white.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
             } else {
                 Text("5-LAYER SPATIAL SOUNDSCAPE MIXER")
@@ -783,7 +1003,7 @@ private struct SoundscapeARBackground: UIViewRepresentable {
 // MARK: - Multi-Touch Performance Overlay (1 & 2 Finger Playable Surface)
 
 private struct MultiTouchPerformanceOverlay: UIViewRepresentable {
-    let onTouches: (CGPoint?, CGPoint?) -> Void
+    let onTouches: ([CGPoint]) -> Void
 
     func makeUIView(context: Context) -> MultiTouchPadView {
         let v = MultiTouchPadView()
@@ -799,7 +1019,7 @@ private struct MultiTouchPerformanceOverlay: UIViewRepresentable {
 }
 
 private final class MultiTouchPadView: UIView {
-    var onTouches: ((CGPoint?, CGPoint?) -> Void)?
+    var onTouches: (([CGPoint]) -> Void)?
     private var orderedTouches: [UITouch] = []
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -824,8 +1044,7 @@ private final class MultiTouchPadView: UIView {
     }
 
     private func emit() {
-        let p = orderedTouches.first?.location(in: self)
-        let s = orderedTouches.count > 1 ? orderedTouches[1].location(in: self) : nil
-        onTouches?(p, s)
+        let pts = orderedTouches.prefix(4).map { $0.location(in: self) }
+        onTouches?(pts)
     }
 }

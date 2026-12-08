@@ -123,11 +123,31 @@ final class ExpressionTracker: @unchecked Sendable {
             var armHeight: Float = 0.5
             var bodyEnergy: Float = 0
             var headTilt: Float = 0
+            var swipeVelX: Float = 0
             var subjectCenter = SIMD2<Float>(0.5, 0.5)
+            var skeleton = BodySkeletonJoints()
+            var poseAngles = BodyPoseAngles()
 
             if let body = bodyReq.results?.first,
                let pts = try? body.recognizedPoints(.all) {
                 detected = true
+
+                func jointPt(_ name: VNHumanBodyPoseObservation.JointName, minConf: Float = 0.18) -> SIMD2<Float>? {
+                    guard let j = pts[name], j.confidence > minConf else { return nil }
+                    return SIMD2<Float>(Float(j.location.x), Float(1.0 - j.location.y))
+                }
+
+                skeleton.neck = jointPt(.neck)
+                skeleton.root = jointPt(.root)
+                skeleton.leftShoulder = jointPt(.leftShoulder)
+                skeleton.leftElbow = jointPt(.leftElbow)
+                skeleton.leftWrist = jointPt(.leftWrist, minConf: 0.14)
+                skeleton.leftHip = jointPt(.leftHip)
+                skeleton.rightShoulder = jointPt(.rightShoulder)
+                skeleton.rightElbow = jointPt(.rightElbow)
+                skeleton.rightWrist = jointPt(.rightWrist, minConf: 0.14)
+                skeleton.rightHip = jointPt(.rightHip)
+
                 let lShoulder = pts[.leftShoulder]
                 let rShoulder = pts[.rightShoulder]
                 let lWrist = pts[.leftWrist]
@@ -146,6 +166,8 @@ final class ExpressionTracker: @unchecked Sendable {
                     shoulderSpan = 0.22
                 }
 
+                poseAngles = Self.computeBodyAngles(skeleton: skeleton)
+
                 if let lw = lWrist, let rw = rWrist, lw.confidence > 0.15, rw.confidence > 0.15 {
                     let span = hypotf(Float(lw.location.x - rw.location.x), Float(lw.location.y - rw.location.y))
                     armSpread = max(0, min(1, (span / shoulderSpan - 0.6) / 2.2))
@@ -156,6 +178,8 @@ final class ExpressionTracker: @unchecked Sendable {
                     let dt = max(1.0 / 60.0, Float(timestamp - self.previousTimestamp))
                     self.previousTimestamp = timestamp
                     if let prev = self.previousWristCenter {
+                        let dx = wCen.x - prev.x
+                        swipeVelX = dx / dt
                         let speed = simd_length(wCen - prev) / dt
                         bodyEnergy = min(1.0, speed * 1.4)
                     }
@@ -163,7 +187,17 @@ final class ExpressionTracker: @unchecked Sendable {
                     self.lock.unlock()
                 } else if let n = nose, n.confidence > 0.2 {
                     subjectCenter = SIMD2<Float>(Float(n.location.x), Float(1.0 - n.location.y))
+                    self.lock.lock()
+                    let dt = max(1.0 / 60.0, Float(timestamp - self.previousTimestamp))
+                    self.previousTimestamp = timestamp
+                    if let prev = self.previousWristCenter {
+                        swipeVelX = (subjectCenter.x - prev.x) / dt
+                        bodyEnergy = min(1.0, abs(swipeVelX) * 1.1)
+                    }
+                    self.previousWristCenter = subjectCenter
+                    self.lock.unlock()
                 }
+                poseAngles.swipeVelocityX = swipeVelX
             }
 
             var smile: Float = 0
@@ -222,11 +256,81 @@ final class ExpressionTracker: @unchecked Sendable {
                 armHeight: ah,
                 bodyEnergy: max(be, sp * 0.65),
                 moodLabel: detected
-                    ? Self.describeMood(smile: s, frown: f, mouth: m, brow: ah, spread: sp)
-                    : "Point camera at a person"
+                    ? (poseAngles.valid ? "\(poseAngles.stance.rawValue) · \(Int(((poseAngles.leftArmToBodyDeg + poseAngles.rightArmToBodyDeg) * 0.5).rounded()))°" : Self.describeMood(smile: s, frown: f, mouth: m, brow: ah, spread: sp))
+                    : "Point camera at a person",
+                poseAngles: poseAngles,
+                skeleton: skeleton
             )
             self.lock.unlock()
         }
+    }
+
+    // MARK: - Anatomical Angle & Stance Analysis (Testable)
+
+    static func computeBodyAngles(skeleton s: BodySkeletonJoints) -> BodyPoseAngles {
+        @inline(__always)
+        func angleDegrees(_ u: SIMD2<Float>, _ v: SIMD2<Float>) -> Float {
+            let lu = simd_length(u)
+            let lv = simd_length(v)
+            guard lu > 1e-4, lv > 1e-4 else { return 0 }
+            let c = max(-1.0, min(1.0, simd_dot(u / lu, v / lv)))
+            return acosf(c) * (180.0 / Float.pi)
+        }
+
+        // Portrait normalized coords have +Y pointing downward
+        let defaultDown = SIMD2<Float>(0, 1)
+
+        var valid = false
+        var leftArmDeg: Float = 0
+        var rightArmDeg: Float = 0
+        var leftElbowDeg: Float = 180
+        var rightElbowDeg: Float = 180
+
+        if let ls = s.leftShoulder, let le = s.leftElbow {
+            valid = true
+            let torsoDown = (s.leftHip.map { $0 - ls }) ?? defaultDown
+            leftArmDeg = angleDegrees(le - ls, torsoDown)
+            if let lw = s.leftWrist {
+                leftElbowDeg = angleDegrees(ls - le, lw - le)
+            }
+        }
+        if let rs = s.rightShoulder, let re = s.rightElbow {
+            valid = true
+            let torsoDown = (s.rightHip.map { $0 - rs }) ?? defaultDown
+            rightArmDeg = angleDegrees(re - rs, torsoDown)
+            if let rw = s.rightWrist {
+                rightElbowDeg = angleDegrees(rs - re, rw - re)
+            }
+        }
+
+        let avgArm = 0.5 * (leftArmDeg + rightArmDeg)
+        let avgElbow = 0.5 * (leftElbowDeg + rightElbowDeg)
+        let minElbow = min(leftElbowDeg, rightElbowDeg)
+
+        let stance: BodyStance
+        if !valid {
+            stance = .calm
+        } else if leftArmDeg >= 122 && rightArmDeg >= 122 {
+            stance = .skyward
+        } else if leftArmDeg >= 62 && leftArmDeg <= 128 && rightArmDeg >= 62 && rightArmDeg <= 128 && avgElbow >= 125 {
+            stance = .wideWings
+        } else if avgArm >= 35 && minElbow <= 114 {
+            stance = .conductor
+        } else if abs(leftArmDeg - rightArmDeg) >= 36 {
+            stance = .asymmetric
+        } else {
+            stance = .calm
+        }
+
+        return BodyPoseAngles(
+            valid: valid,
+            leftArmToBodyDeg: leftArmDeg,
+            rightArmToBodyDeg: rightArmDeg,
+            leftElbowBendDeg: leftElbowDeg,
+            rightElbowBendDeg: rightElbowDeg,
+            stance: stance,
+            swipeVelocityX: 0
+        )
     }
 
     private func sampleCenterDepth(atScreenPoint pt: SIMD2<Float>, depthBuffer: CVPixelBuffer?) -> Float? {

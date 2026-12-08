@@ -1,27 +1,27 @@
+import AVFoundation
 import CoreVideo
 import Foundation
 import Vision
 import simd
 
-/// Tracks up to two human hands using Vision pose detection fused with LiDAR depth,
-/// plus automatic close-range dual-blob LiDAR depth segmentation when hands are very close
-/// or in low light.
+/// Tracks up to four simultaneous human hands via Vision pose estimation fused with
+/// Rear LiDAR or Front TrueDepth depth data, plus close-range LiDAR dual-blob fallback.
 final class HandThereminTracker {
     private let visionQueue = DispatchQueue(label: "com.timspinops.lumascan.handtracker", qos: .userInteractive)
     private let stateLock = NSLock()
 
     private var isProcessingVision = false
     private var latestSnapshot = HandTrackingSnapshot()
-    private var previousPrimary = TrackedHandState()
-    private var previousSecondary = TrackedHandState()
+    private var slotStates = Array(repeating: TrackedHandState(), count: 4)
+    private var slotLastSeen = Array(repeating: TimeInterval(0), count: 4)
     private var lastVisionTimestamp: TimeInterval = 0
 
     func reset() {
         stateLock.lock()
         defer { stateLock.unlock() }
         latestSnapshot = HandTrackingSnapshot()
-        previousPrimary = TrackedHandState()
-        previousSecondary = TrackedHandState()
+        slotStates = Array(repeating: TrackedHandState(), count: 4)
+        slotLastSeen = Array(repeating: TimeInterval(0), count: 4)
         lastVisionTimestamp = 0
     }
 
@@ -31,16 +31,18 @@ final class HandThereminTracker {
         return latestSnapshot
     }
 
-    /// Runs Vision hand pose tracking asynchronously on `capturedImage` fused with `depthBuffer`,
-    /// supplemented by left/right close-range LiDAR depth blobs so 1ft single & dual-hand play works reliably.
+    /// Runs Vision hand pose tracking asynchronously on `capturedImage` (up to 4 simultaneous hands)
+    /// fused with LiDAR `depthBuffer` or Front TrueDepth `capturedDepthData`.
     func submitFrame(
         pixelBuffer: CVPixelBuffer,
         depthBuffer: CVPixelBuffer?,
+        capturedDepthData: AVDepthData? = nil,
         fallbackGrid: [Float],
         gridWidth: Int,
         gridHeight: Int,
         timestamp: TimeInterval,
-        preferDualHand: Bool,
+        maxHandCount: Int = 4,
+        isFrontCamera: Bool = false,
         maxRangeMeters: Float = 0.36
     ) {
         stateLock.lock()
@@ -51,6 +53,8 @@ final class HandThereminTracker {
         isProcessingVision = true
         stateLock.unlock()
 
+        let requestedCount = max(1, min(4, maxHandCount))
+
         visionQueue.async { [weak self] in
             guard let self else { return }
             defer {
@@ -59,17 +63,31 @@ final class HandThereminTracker {
                 self.stateLock.unlock()
             }
 
-            let request = VNDetectHumanHandPoseRequest()
-            request.maximumHandCount = preferDualHand ? 2 : 1
+            let resolvedDepthBuffer: CVPixelBuffer?
+            if let depthBuffer {
+                resolvedDepthBuffer = depthBuffer
+            } else if let capturedDepthData {
+                let converted = capturedDepthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+                resolvedDepthBuffer = converted.depthDataMap
+            } else {
+                resolvedDepthBuffer = nil
+            }
 
-            var observations: [VNHumanHandPoseObservation] = []
-            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
+            let request = VNDetectHumanHandPoseRequest()
+            request.maximumHandCount = requestedCount
+
+            let orientation: CGImagePropertyOrientation = isFrontCamera ? .leftMirrored : .right
+            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
             try? handler.perform([request])
-            observations = request.results ?? []
+            let observations = request.results ?? []
 
             var rawHands: [TrackedHandState] = []
             for obs in observations {
-                if let hand = self.extractHandState(from: obs, depthBuffer: depthBuffer) {
+                if let hand = self.extractHandState(
+                    from: obs,
+                    depthBuffer: resolvedDepthBuffer,
+                    isFrontCamera: isFrontCamera
+                ) {
                     rawHands.append(hand)
                 }
             }
@@ -77,29 +95,27 @@ final class HandThereminTracker {
             var usedFallback = false
             let depthThreshold = max(0.24, maxRangeMeters + 0.14)
 
-            if preferDualHand {
-                if rawHands.count < 2 {
-                    let blobs = Self.extractDualDepthBlobs(
-                        fallbackGrid: fallbackGrid,
-                        gridWidth: gridWidth,
-                        gridHeight: gridHeight,
-                        maxRangeMeters: depthThreshold
-                    )
-                    if rawHands.isEmpty {
-                        if let r = blobs.rightHand { rawHands.append(r); usedFallback = true }
-                        if let l = blobs.leftHand { rawHands.append(l); usedFallback = true }
-                    } else if rawHands.count == 1 {
-                        let existing = rawHands[0]
-                        if existing.screenPosition.x >= 0.5, let l = blobs.leftHand {
-                            rawHands.append(l)
-                            usedFallback = true
-                        } else if existing.screenPosition.x < 0.5, let r = blobs.rightHand {
-                            rawHands.append(r)
-                            usedFallback = true
-                        }
+            if requestedCount >= 2 && rawHands.count < 2 && !isFrontCamera {
+                let blobs = Self.extractDualDepthBlobs(
+                    fallbackGrid: fallbackGrid,
+                    gridWidth: gridWidth,
+                    gridHeight: gridHeight,
+                    maxRangeMeters: depthThreshold
+                )
+                if rawHands.isEmpty {
+                    if let r = blobs.rightHand { rawHands.append(r); usedFallback = true }
+                    if let l = blobs.leftHand { rawHands.append(l); usedFallback = true }
+                } else if rawHands.count == 1 {
+                    let existing = rawHands[0]
+                    if existing.screenPosition.x >= 0.5, let l = blobs.leftHand {
+                        rawHands.append(l)
+                        usedFallback = true
+                    } else if existing.screenPosition.x < 0.5, let r = blobs.rightHand {
+                        rawHands.append(r)
+                        usedFallback = true
                     }
                 }
-            } else if rawHands.isEmpty {
+            } else if requestedCount == 1 && rawHands.isEmpty && !isFrontCamera {
                 if let nearest = Self.extractNearestForegroundBlob(
                     fallbackGrid: fallbackGrid,
                     gridWidth: gridWidth,
@@ -117,28 +133,70 @@ final class HandThereminTracker {
             let dt = max(1.0 / 60.0, min(0.25, Float(timestamp - self.lastVisionTimestamp)))
             self.lastVisionTimestamp = timestamp
 
-            if rawHands.isEmpty {
-                self.previousPrimary.detected = false
-                self.previousSecondary.detected = false
+            // Sort detected hands left-to-right for consistent channel assignment
+            rawHands.sort { $0.screenPosition.x < $1.screenPosition.x }
+
+            // Match detected hands to nearest existing active slots to prevent channel hopping
+            var assignedSlot = [Int](repeating: -1, count: rawHands.count)
+            var usedSlots = Set<Int>()
+
+            for i in 0..<rawHands.count {
+                var bestSlot = -1
+                var bestDist: Float = 0.28
+                for s in 0..<4 where !usedSlots.contains(s) && self.slotStates[s].detected {
+                    let d = simd_length(rawHands[i].screenPosition - self.slotStates[s].screenPosition)
+                    if d < bestDist {
+                        bestDist = d
+                        bestSlot = s
+                    }
+                }
+                if bestSlot >= 0 {
+                    assignedSlot[i] = bestSlot
+                    usedSlots.insert(bestSlot)
+                }
+            }
+
+            // Fill remaining new hands into free slots left-to-right
+            for i in 0..<rawHands.count where assignedSlot[i] < 0 {
+                if let free = (0..<4).first(where: { !usedSlots.contains($0) }) {
+                    assignedSlot[i] = free
+                    usedSlots.insert(free)
+                }
+            }
+
+            for i in 0..<rawHands.count {
+                let slot = assignedSlot[i]
+                guard slot >= 0 && slot < 4 else { continue }
+                var next = self.smoothHand(rawHands[i], previous: &self.slotStates[slot], dt: dt)
+                next.slotIndex = slot
+                self.slotStates[slot] = next
+                self.slotLastSeen[slot] = timestamp
+            }
+
+            // Brief 0.22s hold-over grace so fast hand crossovers don't drop channels abruptly
+            for s in 0..<4 where !usedSlots.contains(s) {
+                if self.slotStates[s].detected && (timestamp - self.slotLastSeen[s]) > 0.22 {
+                    self.slotStates[s].detected = false
+                    self.slotStates[s].velocity = 0
+                    self.slotStates[s].acceleration = 0
+                }
+            }
+
+            let activeHands = self.slotStates.filter { $0.detected }
+            if activeHands.isEmpty {
                 self.latestSnapshot = HandTrackingSnapshot()
                 return
             }
 
-            // Right-most hand = Hand A (Pitch), Left-most hand = Hand B (Volume & Timbre)
-            rawHands.sort { $0.screenPosition.x > $1.screenPosition.x }
-
-            let primary = self.smoothHand(rawHands[0], previous: &self.previousPrimary, dt: dt)
-            var secondary = TrackedHandState()
-            if rawHands.count > 1 {
-                secondary = self.smoothHand(rawHands[1], previous: &self.previousSecondary, dt: dt)
-            } else {
-                self.previousSecondary.detected = false
-            }
+            let xSorted = activeHands.sorted { $0.screenPosition.x < $1.screenPosition.x }
+            let primary = xSorted.last ?? TrackedHandState()
+            let secondary = xSorted.count > 1 ? xSorted.first! : TrackedHandState()
 
             self.latestSnapshot = HandTrackingSnapshot(
                 primaryHand: primary,
                 secondaryHand: secondary,
-                handCount: rawHands.count,
+                hands: activeHands,
+                handCount: activeHands.count,
                 usedDepthFallback: usedFallback
             )
         }
@@ -180,6 +238,7 @@ final class HandThereminTracker {
         let dist = samples[samples.count / 4]
         let center = weightedPos / weightSum
         return TrackedHandState(
+            slotIndex: 0,
             detected: true,
             screenPosition: center,
             distanceMeters: dist,
@@ -230,12 +289,13 @@ final class HandThereminTracker {
             }
         }
 
-        func makeHand(samples: inout [Float], posSum: SIMD2<Float>, weight: Float) -> TrackedHandState? {
+        func makeHand(samples: inout [Float], posSum: SIMD2<Float>, weight: Float, slot: Int) -> TrackedHandState? {
             guard samples.count >= 3, weight > 0.01 else { return nil }
             samples.sort()
             let dist = samples[samples.count / 4]
             let center = posSum / weight
             return TrackedHandState(
+                slotIndex: slot,
                 detected: true,
                 screenPosition: center,
                 distanceMeters: dist,
@@ -247,8 +307,8 @@ final class HandThereminTracker {
         }
 
         return (
-            rightHand: makeHand(samples: &rightSamples, posSum: rightPos, weight: rightWeight),
-            leftHand: makeHand(samples: &leftSamples, posSum: leftPos, weight: leftWeight)
+            rightHand: makeHand(samples: &rightSamples, posSum: rightPos, weight: rightWeight, slot: 1),
+            leftHand: makeHand(samples: &leftSamples, posSum: leftPos, weight: leftWeight, slot: 0)
         )
     }
 
@@ -256,7 +316,8 @@ final class HandThereminTracker {
 
     private func extractHandState(
         from observation: VNHumanHandPoseObservation,
-        depthBuffer: CVPixelBuffer?
+        depthBuffer: CVPixelBuffer?,
+        isFrontCamera: Bool
     ) -> TrackedHandState? {
         guard let points = try? observation.recognizedPoints(.all) else { return nil }
 
@@ -267,7 +328,6 @@ final class HandThereminTracker {
                 palmPts.append(SIMD2<Float>(Float(pt.location.x), Float(1.0 - pt.location.y)))
             }
         }
-        // Fallback to ANY visible finger/knuckle joint when close-up palm/wrist is partially cropped
         if palmPts.isEmpty {
             for (_, pt) in points where pt.confidence > 0.15 {
                 palmPts.append(SIMD2<Float>(Float(pt.location.x), Float(1.0 - pt.location.y)))
@@ -280,7 +340,8 @@ final class HandThereminTracker {
         center /= Float(palmPts.count)
 
         let depth: Float
-        if let depthBuffer, let sampled = sampleDepthMedian(atScreenPoint: center, depthBuffer: depthBuffer) {
+        if let depthBuffer,
+           let sampled = sampleDepthMedian(atScreenPoint: center, depthBuffer: depthBuffer, isFrontCamera: isFrontCamera) {
             depth = sampled
         } else {
             let wrist = points[.wrist]
@@ -304,6 +365,7 @@ final class HandThereminTracker {
         }
 
         return TrackedHandState(
+            slotIndex: 0,
             detected: true,
             screenPosition: center,
             distanceMeters: max(0.06, min(2.0, depth)),
@@ -316,7 +378,8 @@ final class HandThereminTracker {
 
     private func sampleDepthMedian(
         atScreenPoint pt: SIMD2<Float>,
-        depthBuffer: CVPixelBuffer
+        depthBuffer: CVPixelBuffer,
+        isFrontCamera: Bool
     ) -> Float? {
         CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly) }
@@ -327,8 +390,10 @@ final class HandThereminTracker {
         let floatsPerRow = CVPixelBufferGetBytesPerRow(depthBuffer) / MemoryLayout<Float>.stride
         let ptr = base.assumingMemoryBound(to: Float.self)
 
-        let cx = min(w - 1, max(0, Int(pt.y * Float(w))))
-        let cy = min(h - 1, max(0, Int((1.0 - pt.x) * Float(h))))
+        let u = pt.y
+        let v = isFrontCamera ? pt.x : (1.0 - pt.x)
+        let cx = min(w - 1, max(0, Int(u * Float(w))))
+        let cy = min(h - 1, max(0, Int(v * Float(h))))
 
         var samples: [Float] = []
         samples.reserveCapacity(25)
@@ -357,7 +422,7 @@ final class HandThereminTracker {
             return raw
         }
 
-        let posAlpha: Float = 0.42
+        let posAlpha: Float = 0.44
         let depthAlpha: Float = 0.38
 
         let smoothedPos = previous.screenPosition * (1 - posAlpha) + raw.screenPosition * posAlpha
@@ -373,6 +438,7 @@ final class HandThereminTracker {
         let smoothAccel = previous.acceleration * 0.65 + instAccel * 0.35
 
         let updated = TrackedHandState(
+            slotIndex: previous.slotIndex,
             detected: true,
             screenPosition: smoothedPos,
             distanceMeters: smoothedDepth,

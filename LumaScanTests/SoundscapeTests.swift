@@ -376,4 +376,229 @@ final class SoundscapeTests: XCTestCase {
         XCTAssertGreaterThan(outFrown.packet.voice1.gain, outSmile.packet.voice1.gain, "Open mouth should swell expression volume")
         XCTAssertTrue(outFrown.packet.voice3.active, "Frown should activate deep minor drone voice")
     }
+
+    func testFourHandAutoDetectControlsFourSweepingChannelsAndFaceHarmony() {
+        var cfg = SoundscapeMappingBuilder.ConfigSnapshot()
+        cfg.mode = .dualHandTheremin
+        cfg.useFrontTrueDepthForHands = true
+        cfg.autoEvolveHarmony = true
+        cfg.thereminRangeMeters = 0.36
+
+        let fourHands: [TrackedHandState] = [
+            TrackedHandState(slotIndex: 0, detected: true, screenPosition: SIMD2<Float>(0.12, 0.70), distanceMeters: 0.30, heightNormalized: 0.30, velocity: 0.3, acceleration: 1.0, pinchOpenness: 0.4),
+            TrackedHandState(slotIndex: 1, detected: true, screenPosition: SIMD2<Float>(0.38, 0.45), distanceMeters: 0.24, heightNormalized: 0.55, velocity: 0.5, acceleration: 1.4, pinchOpenness: 0.6),
+            TrackedHandState(slotIndex: 2, detected: true, screenPosition: SIMD2<Float>(0.64, 0.30), distanceMeters: 0.18, heightNormalized: 0.70, velocity: 0.8, acceleration: 2.0, pinchOpenness: 0.7),
+            TrackedHandState(slotIndex: 3, detected: true, screenPosition: SIMD2<Float>(0.88, 0.20), distanceMeters: 0.12, heightNormalized: 0.80, velocity: 1.1, acceleration: 2.5, pinchOpenness: 0.9)
+        ]
+
+        let snapshot = HandTrackingSnapshot(
+            primaryHand: fourHands[3],
+            secondaryHand: fourHands[0],
+            hands: fourHands,
+            handCount: 4,
+            usedDepthFallback: false
+        )
+
+        let smilingExpr = ExpressionState(
+            detected: true,
+            source: .frontTrueDepth,
+            smileAmount: 0.80,
+            frownAmount: 0.0,
+            mouthOpenAmount: 0.75,
+            browRaiseAmount: 0.2,
+            headTilt: 0.0,
+            distanceMeters: 0.45,
+            armSpread: 0,
+            armHeight: 0.5,
+            bodyEnergy: 0.5,
+            moodLabel: "Joyful Chorus · Major"
+        )
+
+        let out = SoundscapeMappingBuilder.buildControlPacket(
+            config: cfg,
+            motion: MotionAnalysisSnapshot(),
+            hands: snapshot,
+            orchestraVoices: [],
+            expression: smilingExpr,
+            sessionElapsed: 0,
+            impulseID: 7
+        )
+
+        XCTAssertTrue(out.chordName.contains("maj"), "TrueDepth smile during 4-hand performance should select Major harmony")
+        XCTAssertTrue(out.packet.voice0.active && out.packet.voice1.active && out.packet.voice2.active && out.packet.voice3.active,
+                      "All 4 auto-detected hands must drive 4 simultaneous synth channels")
+        XCTAssertTrue(out.packet.voice4.active, "Companion chord bed voice4 should also blend beneath the 4 channels")
+        XCTAssertEqual(out.packet.voice0.engine, .ambientPad)
+        XCTAssertEqual(out.packet.voice1.engine, .choir)
+        XCTAssertEqual(out.packet.voice2.engine, .wavetable)
+        XCTAssertEqual(out.packet.voice3.engine, .granularSynth)
+        XCTAssertLessThan(out.packet.voice0.pan, -0.35, "Left-most hand should pan left")
+        XCTAssertGreaterThan(out.packet.voice3.pan, 0.35, "Right-most hand should pan right")
+
+        let dsp = MultiVoiceSoundscapeDSP(sampleRate: 44100.0)
+        dsp.updateControl(out.packet)
+        let frameCount = 2048
+        var left = [Float](repeating: 0, count: frameCount)
+        var right = [Float](repeating: 0, count: frameCount)
+        left.withUnsafeMutableBufferPointer { lPtr in
+            right.withUnsafeMutableBufferPointer { rPtr in
+                dsp.render(frameCount: frameCount, left: lPtr.baseAddress!, right: rPtr.baseAddress!)
+            }
+        }
+        let peak = max(left.map { abs($0) }.max() ?? 0, right.map { abs($0) }.max() ?? 0)
+        XCTAssertGreaterThan(peak, 0.02, "4-hand multi-channel mix must produce clear audio output")
+        XCTAssertLessThanOrEqual(peak, 1.0, "4-hand multi-channel mix must stay bounded without clipping")
+    }
+
+    func testBodyPoseAngleCalculationAndStanceClassification() {
+        // Wide Wings / T-pose: arms extended horizontally (~90 deg from body, straight elbows ~180 deg)
+        let wingsSkeleton = BodySkeletonJoints(
+            neck: SIMD2<Float>(0.50, 0.25),
+            root: SIMD2<Float>(0.50, 0.65),
+            leftShoulder: SIMD2<Float>(0.42, 0.30),
+            leftElbow: SIMD2<Float>(0.25, 0.30),
+            leftWrist: SIMD2<Float>(0.10, 0.30),
+            leftHip: SIMD2<Float>(0.44, 0.65),
+            rightShoulder: SIMD2<Float>(0.58, 0.30),
+            rightElbow: SIMD2<Float>(0.75, 0.30),
+            rightWrist: SIMD2<Float>(0.90, 0.30),
+            rightHip: SIMD2<Float>(0.56, 0.65)
+        )
+        let wings = ExpressionTracker.computeBodyAngles(skeleton: wingsSkeleton)
+        XCTAssertTrue(wings.valid)
+        XCTAssertEqual(wings.leftArmToBodyDeg, 90.0, accuracy: 8.0)
+        XCTAssertEqual(wings.rightArmToBodyDeg, 90.0, accuracy: 8.0)
+        XCTAssertEqual(wings.leftElbowBendDeg, 180.0, accuracy: 5.0)
+        XCTAssertEqual(wings.stance, .wideWings)
+
+        // Skyward Lift: arms raised upward (~150-180 deg from downward torso)
+        let skySkeleton = BodySkeletonJoints(
+            leftShoulder: SIMD2<Float>(0.42, 0.45),
+            leftElbow: SIMD2<Float>(0.36, 0.28),
+            leftWrist: SIMD2<Float>(0.32, 0.14),
+            leftHip: SIMD2<Float>(0.44, 0.78),
+            rightShoulder: SIMD2<Float>(0.58, 0.45),
+            rightElbow: SIMD2<Float>(0.64, 0.28),
+            rightWrist: SIMD2<Float>(0.68, 0.14),
+            rightHip: SIMD2<Float>(0.56, 0.78)
+        )
+        let sky = ExpressionTracker.computeBodyAngles(skeleton: skySkeleton)
+        XCTAssertGreaterThan(sky.leftArmToBodyDeg, 140.0)
+        XCTAssertEqual(sky.stance, .skyward)
+
+        // Conductor bent elbows (~90 deg elbow bend)
+        let conductorSkeleton = BodySkeletonJoints(
+            leftShoulder: SIMD2<Float>(0.42, 0.40),
+            leftElbow: SIMD2<Float>(0.28, 0.48),
+            leftWrist: SIMD2<Float>(0.28, 0.30),
+            leftHip: SIMD2<Float>(0.44, 0.75),
+            rightShoulder: SIMD2<Float>(0.58, 0.40),
+            rightElbow: SIMD2<Float>(0.72, 0.48),
+            rightWrist: SIMD2<Float>(0.72, 0.30),
+            rightHip: SIMD2<Float>(0.56, 0.75)
+        )
+        let conductor = ExpressionTracker.computeBodyAngles(skeleton: conductorSkeleton)
+        XCTAssertLessThan(conductor.leftElbowBendDeg, 105.0)
+        XCTAssertEqual(conductor.stance, .conductor)
+    }
+
+    func testDirectionalSwishSweepsStereoPanLeftToRightAndRightToLeft() {
+        func measureSwishStart(direction: Float) -> (leftStart: Float, rightStart: Float, leftEnd: Float, rightEnd: Float) {
+            let dsp = MultiVoiceSoundscapeDSP(sampleRate: 44100.0)
+            var packet = DSPControlPacket()
+            packet.bypassEffectsForRawMode = true
+            packet.masterGain = 0.9
+            packet.swishID = 42
+            packet.swishDirection = direction
+            packet.swishIntensity = 0.95
+            packet.swishBaseFreqHz = 360.0
+            dsp.updateControl(packet)
+
+            // Total duration ~0.34s (~15,000 samples); measure early half vs late half RMS
+            let total = 14000
+            var left = [Float](repeating: 0, count: total)
+            var right = [Float](repeating: 0, count: total)
+            left.withUnsafeMutableBufferPointer { lPtr in
+                right.withUnsafeMutableBufferPointer { rPtr in
+                    dsp.render(frameCount: total, left: lPtr.baseAddress!, right: rPtr.baseAddress!)
+                }
+            }
+
+            func rms(_ slice: ArraySlice<Float>) -> Float {
+                let s = slice.reduce(Float(0)) { $0 + $1 * $1 }
+                return sqrtf(s / Float(max(1, slice.count)))
+            }
+            return (
+                rms(left[400..<4500]),
+                rms(right[400..<4500]),
+                rms(left[9000..<13500]),
+                rms(right[9000..<13500])
+            )
+        }
+
+        let lr = measureSwishStart(direction: 1.0)
+        XCTAssertGreaterThan(lr.leftStart, lr.rightStart * 1.4, "Left->Right swish must start louder in Left ear")
+        XCTAssertGreaterThan(lr.rightEnd, lr.leftEnd * 1.4, "Left->Right swish must finish louder in Right ear")
+
+        let rl = measureSwishStart(direction: -1.0)
+        XCTAssertGreaterThan(rl.rightStart, rl.leftStart * 1.4, "Right->Left swish must start louder in Right ear")
+        XCTAssertGreaterThan(rl.leftEnd, rl.rightEnd * 1.4, "Right->Left swish must finish louder in Left ear")
+    }
+
+    func testArpeggiatorCyclesChordNotesWithSweepingFilter() {
+        let arp = ArpeggiatorConfig(
+            enabled: true,
+            pattern: .shimmer,
+            bpm: 120.0,
+            engine: .analogSynth,
+            volume: 0.7,
+            filterSweepRateHz: 0.5,
+            filterSweepDepth: 0.9,
+            filterResonance: 0.65
+        )
+        let chord = HarmonicProgressionEngine.currentChord(
+            at: 0,
+            autoEvolve: false,
+            mood: .brightMajor,
+            baseRoot: 0,
+            lockedScale: .major
+        )
+
+        var seenFreqs = Set<Int>()
+        var minCut: Float = .greatestFiniteMagnitude
+        var maxCut: Float = 0
+
+        for step in 0..<16 {
+            let t = Double(step) * 0.125 // 8th/16th steps across 2 seconds (full 0.5 Hz sweep)
+            let eval = ArpeggiatorEngine.evaluate(
+                at: t,
+                config: arp,
+                chord: chord,
+                motionMod: 0.25,
+                elbowSharpness: 0.3
+            )
+            seenFreqs.insert(Int(eval.frequencyHz.rounded()))
+            minCut = min(minCut, eval.cutoffHz)
+            maxCut = max(maxCut, eval.cutoffHz)
+        }
+
+        XCTAssertGreaterThanOrEqual(seenFreqs.count, 3, "Arpeggiator must step across multiple chord tones")
+        XCTAssertGreaterThan(maxCut, minCut * 2.5, "Sweep filter cutoff must span a wide musical range")
+
+        var cfg = SoundscapeMappingBuilder.ConfigSnapshot()
+        cfg.mode = .motionSonification
+        cfg.sonificationStyle = .musical
+        cfg.arpeggiator = arp
+
+        let out = SoundscapeMappingBuilder.buildControlPacket(
+            config: cfg,
+            motion: MotionAnalysisSnapshot(),
+            hands: HandTrackingSnapshot(),
+            orchestraVoices: [],
+            sessionElapsed: 0.35,
+            impulseID: 1
+        )
+        XCTAssertTrue(out.packet.voice7.active, "Voice 7 should host the sweeping-filter arpeggiator when enabled")
+        XCTAssertGreaterThan(out.packet.voice7.resonance, 0.5)
+    }
 }

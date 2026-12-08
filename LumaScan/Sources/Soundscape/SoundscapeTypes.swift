@@ -18,7 +18,7 @@ enum SoundscapeMode: String, CaseIterable, Identifiable, Sendable {
         case .motionSonification: return "MOTION"
         case .multiLayer: return "LAYERS"
         case .theremin: return "THEREMIN"
-        case .dualHandTheremin: return "DUAL HAND"
+        case .dualHandTheremin: return "4-HAND"
         case .environmentalOrchestra: return "ORCHESTRA"
         case .expression: return "EXPRESS"
         }
@@ -29,7 +29,7 @@ enum SoundscapeMode: String, CaseIterable, Identifiable, Sendable {
         case .motionSonification: return "Motion speed & energy turned into evolving multi-layer sound"
         case .multiLayer: return "5 spatial zones driving pads, strings, bass & particles"
         case .theremin: return "Close-range 1 ft aerial pitch & volume (auto-flips upside down)"
-        case .dualHandTheremin: return "Two-hand expressive pitch, volume & timbre performance"
+        case .dualHandTheremin: return "Auto-detect 1–4 hands on TrueDepth/LiDAR driving 4 sweeping channels"
         case .environmentalOrchestra: return "Conduct walls, furniture & people like a living orchestra"
         case .expression: return "TrueDepth face & body expression into evolving ambient music"
         }
@@ -54,6 +54,38 @@ enum ExpressionCameraSource: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum BodyStance: String, Equatable, Sendable {
+    case calm = "Grounded"
+    case wideWings = "Wide Horizon"
+    case skyward = "Skyward Lift"
+    case conductor = "Rhythmic Stance"
+    case asymmetric = "Dynamic Diagonal"
+}
+
+struct BodyPoseAngles: Equatable, Sendable {
+    var valid: Bool = false
+    var leftArmToBodyDeg: Float = 0
+    var rightArmToBodyDeg: Float = 0
+    var leftElbowBendDeg: Float = 180
+    var rightElbowBendDeg: Float = 180
+    var stance: BodyStance = .calm
+    /// Positive = Left -> Right horizontal swipe velocity; Negative = Right -> Left
+    var swipeVelocityX: Float = 0
+}
+
+struct BodySkeletonJoints: Equatable, Sendable {
+    var neck: SIMD2<Float>?
+    var root: SIMD2<Float>?
+    var leftShoulder: SIMD2<Float>?
+    var leftElbow: SIMD2<Float>?
+    var leftWrist: SIMD2<Float>?
+    var leftHip: SIMD2<Float>?
+    var rightShoulder: SIMD2<Float>?
+    var rightElbow: SIMD2<Float>?
+    var rightWrist: SIMD2<Float>?
+    var rightHip: SIMD2<Float>?
+}
+
 struct ExpressionState: Equatable, Sendable {
     var detected: Bool = false
     var source: ExpressionCameraSource = .frontTrueDepth
@@ -67,6 +99,91 @@ struct ExpressionState: Equatable, Sendable {
     var armHeight: Float = 0.5
     var bodyEnergy: Float = 0
     var moodLabel: String = "Listening…"
+    var poseAngles = BodyPoseAngles()
+    var skeleton = BodySkeletonJoints()
+}
+
+// MARK: - Sweeping-Filter Arpeggiator
+
+enum ArpPattern: String, CaseIterable, Identifiable, Sendable {
+    case up = "Up"
+    case down = "Down"
+    case upDown = "Up/Down"
+    case shimmer = "Shimmer"
+    case sparkle = "Sparkle"
+
+    var id: String { rawValue }
+}
+
+struct ArpeggiatorConfig: Equatable, Sendable {
+    var enabled: Bool = false
+    var pattern: ArpPattern = .shimmer
+    var bpm: Float = 112.0
+    var engine: SynthEngineType = .analogSynth
+    var volume: Float = 0.64
+    var filterSweepRateHz: Float = 0.28
+    var filterSweepDepth: Float = 0.85
+    var filterResonance: Float = 0.58
+}
+
+enum ArpeggiatorEngine {
+    static func evaluate(
+        at timestamp: TimeInterval,
+        config: ArpeggiatorConfig,
+        chord: ChordVoicing,
+        motionMod: Float,
+        elbowSharpness: Float
+    ) -> (frequencyHz: Float, cutoffHz: Float, stepIndex: UInt32, gateGain: Float) {
+        let baseBpm = max(55.0, min(190.0, config.bpm * (1.0 + max(0, min(1, elbowSharpness)) * 0.22)))
+        let stepsPerSec = Double(baseBpm / 60.0) * 4.0 // 16th-note pulse
+        let exactStep = max(0.0, timestamp * stepsPerSec)
+        let stepInt = Int(floor(exactStep))
+        let stepFrac = Float(exactStep - floor(exactStep))
+
+        // Build 2-octave chord note ladder
+        var notes: [Float] = []
+        let count = max(1, chord.chordIntervals.count)
+        for oct in 4...5 {
+            for deg in 0..<min(4, count) {
+                notes.append(HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: deg, octave: oct))
+            }
+        }
+        if notes.isEmpty { notes = [261.63] }
+
+        let noteIdx: Int
+        let len = notes.count
+        switch config.pattern {
+        case .up:
+            noteIdx = stepInt % len
+        case .down:
+            noteIdx = (len - 1) - (stepInt % len)
+        case .upDown:
+            let cycle = max(1, len * 2 - 2)
+            let pos = stepInt % cycle
+            noteIdx = pos < len ? pos : (cycle - pos)
+        case .shimmer:
+            let pat = [0, 2, 1, 4, 2, 5, 3, 6]
+            noteIdx = pat[stepInt % pat.count] % len
+        case .sparkle:
+            let pat = [0, 4, 2, 7, 1, 5, 3, 6]
+            noteIdx = pat[stepInt % pat.count] % len
+        }
+
+        // Smooth sweeping resonant low-pass filter LFO
+        let lfo = 0.5 + 0.5 * Float(sin(2.0 * Double.pi * Double(max(0.04, config.filterSweepRateHz)) * timestamp))
+        let sweepFactor = max(0, min(1, lfo * config.filterSweepDepth + max(0, min(1, motionMod)) * 0.35))
+        let cutoffHz = 260.0 + powf(sweepFactor, 1.55) * 6600.0
+
+        // Crisp 16th-note pluck decay
+        let gateGain = config.volume * max(0.22, expf(-stepFrac * 2.1))
+
+        return (
+            frequencyHz: notes[noteIdx],
+            cutoffHz: cutoffHz,
+            stepIndex: UInt32(truncatingIfNeeded: stepInt &+ 1),
+            gateGain: gateGain
+        )
+    }
 }
 
 enum SonificationStyle: String, CaseIterable, Identifiable, Sendable {
@@ -543,7 +660,25 @@ struct OrchestraVoiceTelemetry: Identifiable, Equatable, Sendable {
 
 // MARK: - Telemetry & Analysis Snapshots
 
+struct HandChannelConfig: Identifiable, Equatable, Sendable {
+    let id: Int
+    var name: String
+    var engine: SynthEngineType
+    var enabled: Bool
+    var volume: Float
+    var octaveOffset: Int
+    var chordDegree: Int
+
+    static let defaultChannels: [HandChannelConfig] = [
+        HandChannelConfig(id: 0, name: "Ch 1 · Deep Pad", engine: .ambientPad, enabled: true, volume: 0.78, octaveOffset: -1, chordDegree: 0),
+        HandChannelConfig(id: 1, name: "Ch 2 · Vocal Choir", engine: .choir, enabled: true, volume: 0.76, octaveOffset: 0, chordDegree: 1),
+        HandChannelConfig(id: 2, name: "Ch 3 · Melodic Lead", engine: .wavetable, enabled: true, volume: 0.82, octaveOffset: 0, chordDegree: 2),
+        HandChannelConfig(id: 3, name: "Ch 4 · Sparkle Bells", engine: .granularSynth, enabled: true, volume: 0.72, octaveOffset: 1, chordDegree: 4)
+    ]
+}
+
 struct TrackedHandState: Equatable, Sendable {
+    var slotIndex: Int = 0
     var detected: Bool = false
     var screenPosition: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
     var distanceMeters: Float = 0.25
@@ -556,6 +691,7 @@ struct TrackedHandState: Equatable, Sendable {
 struct HandTrackingSnapshot: Equatable, Sendable {
     var primaryHand = TrackedHandState()
     var secondaryHand = TrackedHandState()
+    var hands: [TrackedHandState] = []
     var handCount: Int = 0
     var usedDepthFallback: Bool = false
 }

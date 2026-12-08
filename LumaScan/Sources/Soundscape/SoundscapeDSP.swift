@@ -73,6 +73,12 @@ struct DSPControlPacket {
     var masterGain: Float = 0.85
     var isMuted: Bool = false
 
+    // Directional stereo swish trigger (+1 = L->R, -1 = R->L)
+    var swishID: UInt32 = 0
+    var swishDirection: Float = 1.0
+    var swishIntensity: Float = 0.0
+    var swishBaseFreqHz: Float = 320.0
+
     subscript(index: Int) -> VoiceControlTarget {
         get {
             switch index {
@@ -616,6 +622,18 @@ final class MultiVoiceSoundscapeDSP {
     private var dcPrevInL: Float = 0, dcPrevOutL: Float = 0
     private var dcPrevInR: Float = 0, dcPrevOutR: Float = 0
 
+    // Directional Stereo Swish synthesizer states (zero heap allocations)
+    private var lastSwishID: UInt32 = 0
+    private var swishRemaining: Int = 0
+    private var swishDuration: Int = 15000
+    private var swishDir: Float = 1.0
+    private var swishAmp: Float = 0
+    private var swishBaseHz: Float = 320
+    private var swishRng: UInt32 = 0x51A7_9C3D
+    private var swishPinkB0: Float = 0, swishPinkB1: Float = 0, swishPinkB2: Float = 0
+    private var swishBpLow: Float = 0, swishBpBand: Float = 0
+    private var swishPhase: Float = 0
+
     init(sampleRate: Double = 44100.0) {
         let sr = Float(max(22050.0, sampleRate))
         self.sampleRate = sr
@@ -728,6 +746,15 @@ final class MultiVoiceSoundscapeDSP {
         let reverbAmt = applyFX ? eff(fx.reverb) : 0
         let spatialOn = applyFX && fx.spatialAudio.enabled
 
+        if packet.swishID != lastSwishID && packet.swishIntensity > 0.08 {
+            lastSwishID = packet.swishID
+            swishDuration = max(4096, Int(sampleRate * 0.34))
+            swishRemaining = swishDuration
+            swishDir = packet.swishDirection >= 0 ? 1.0 : -1.0
+            swishAmp = min(1.0, packet.swishIntensity) * 0.78
+            swishBaseHz = max(160.0, min(900.0, packet.swishBaseFreqHz))
+        }
+
         var v0 = packet.voice0; v0.spatialEnabled = spatialOn && v0.spatialEnabled
         var v1 = packet.voice1; v1.spatialEnabled = spatialOn && v1.spatialEnabled
         var v2 = packet.voice2; v2.spatialEnabled = spatialOn && v2.spatialEnabled
@@ -757,6 +784,36 @@ final class MultiVoiceSoundscapeDSP {
 
             var sL = sumL
             var sR = sumR
+
+            if swishRemaining > 0 {
+                let progress = 1.0 - Float(swishRemaining) / Float(max(1, swishDuration))
+                swishRemaining -= 1
+
+                swishRng = swishRng &* 1664525 &+ 1013904223
+                let w = (Float(swishRng >> 8) / Float(1 << 24)) * 2.0 - 1.0
+                swishPinkB0 = 0.99765 * swishPinkB0 + w * 0.0990460
+                swishPinkB1 = 0.96300 * swishPinkB1 + w * 0.2965164
+                swishPinkB2 = 0.57000 * swishPinkB2 + w * 1.0526913
+                let pink = (swishPinkB0 + swishPinkB1 + swishPinkB2 + w * 0.1848) * 0.22
+
+                // Bell-shaped Doppler crest bandpass + harmonic shimmer whistle
+                let crest = sinf(Float.pi * progress)
+                let centerFreq = min(sampleRate * 0.36, 360.0 + crest * 4200.0)
+                let cf = 2.0 * sinf(Float.pi * centerFreq * invSR)
+                swishBpLow += cf * swishBpBand
+                let bpHigh = pink - swishBpLow - 0.32 * swishBpBand
+                swishBpBand += cf * bpHigh
+
+                swishPhase += (swishBaseHz * (0.85 + crest * 0.65)) * invSR
+                if swishPhase >= 1.0 { swishPhase -= 1.0 }
+                let whistle = sinf(swishPhase * 2.0 * Float.pi) * 0.22 * crest
+
+                let swishMono = (swishBpBand * 1.45 + whistle) * crest * swishAmp
+                let swishPan = max(-0.98, min(0.98, -swishDir * 0.95 + (swishDir * 1.90) * progress))
+                let panAngle = (swishPan + 1.0) * 0.25 * Float.pi
+                sL += swishMono * cosf(panAngle)
+                sR += swishMono * sinf(panAngle)
+            }
 
             if applyFX {
                 // 1. Tape Saturation

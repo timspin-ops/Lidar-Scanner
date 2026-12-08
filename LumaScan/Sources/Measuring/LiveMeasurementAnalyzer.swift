@@ -168,23 +168,61 @@ enum LiveMeasurementAnalyzer {
         let nyT = (Float(topRow) + 0.5) / Float(height)
         let nyB = (Float(bottomRow) + 0.5) / Float(height)
 
+        let tl = unprojectDepthPixel(gx: leftCol, gy: topRow, width: width, height: height, depthMeters: zCenter, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let tr = unprojectDepthPixel(gx: rightCol, gy: topRow, width: width, height: height, depthMeters: zCenter, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let br = unprojectDepthPixel(gx: rightCol, gy: bottomRow, width: width, height: height, depthMeters: zCenter, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let bl = unprojectDepthPixel(gx: leftCol, gy: bottomRow, width: width, height: height, depthMeters: zCenter, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let cornersWorld = [tl, tr, br, bl]
+        let metrics = computeQuadMetrics(cornersWorld)
+
         return LiveTargetMeasurement(
             kind: kind,
             label: kind == .object ? "Target Object" : (kind == .table ? "Flat Surface" : "Measured Surface"),
             widthMeters: spanW,
             heightMeters: spanH,
+            thicknessMeters: nil,
             areaSqMeters: spanW * spanH,
             distanceMeters: zCenter,
             surfaceAngleDeg: surfaceAngleDeg,
             confidence: 0.75,
+            cornerAnglesDeg: metrics.cornerAngles,
+            edgeLengthsMeters: metrics.edgeLengths,
             cornerScreenPoints: [
                 SIMD2<Float>(nxL, nyT),
                 SIMD2<Float>(nxR, nyT),
                 SIMD2<Float>(nxR, nyB),
                 SIMD2<Float>(nxL, nyB)
             ],
-            worldCenter: pC
+            worldCenter: pC,
+            worldCorners: cornersWorld
         )
+    }
+
+    static func computeQuadMetrics(_ corners: [SIMD3<Float>]) -> (edgeLengths: [Float], cornerAngles: [Float]) {
+        guard corners.count == 4 else {
+            return ([], [90, 90, 90, 90])
+        }
+        var edges: [Float] = []
+        edges.reserveCapacity(4)
+        var angles: [Float] = []
+        angles.reserveCapacity(4)
+        for i in 0..<4 {
+            let prev = corners[(i + 3) % 4]
+            let cur = corners[i]
+            let next = corners[(i + 1) % 4]
+            edges.append(simd_length(next - cur))
+            let u = prev - cur
+            let v = next - cur
+            let lu = simd_length(u)
+            let lv = simd_length(v)
+            if lu > 1e-4 && lv > 1e-4 {
+                let c = max(-1.0, min(1.0, simd_dot(u / lu, v / lv)))
+                angles.append(acosf(c) * (180.0 / Float.pi))
+            } else {
+                angles.append(90.0)
+            }
+        }
+        return (edges, angles)
     }
 
     private static func detectDoorwayOpening(
@@ -300,27 +338,63 @@ enum LiveMeasurementAnalyzer {
             ? max(1.4, min(2.8, measuredHeight))
             : max(1.85, measuredHeight)
 
+        // Estimate door frame jamb thickness by comparing reveal depth just inside jamb vs outer wall casing
+        func jambRevealThickness(edgeCol: Int, stepOutward: Int, jambDepth: Float) -> Float? {
+            var minWallZ: Float = jambDepth
+            var maxInnerZ: Float = jambDepth
+            for offset in 1...4 {
+                let col = edgeCol + stepOutward * offset
+                guard col >= 0 && col < width else { continue }
+                let d = rowAvgDepth(col, centerRow: midY)
+                if d > 0.2 {
+                    minWallZ = min(minWallZ, d)
+                    if d < zCenter - 0.15 {
+                        maxInnerZ = max(maxInnerZ, d)
+                    }
+                }
+            }
+            let diff = max(jambDepth - minWallZ, maxInnerZ - jambDepth)
+            return (diff >= 0.04 && diff <= 0.45) ? diff : nil
+        }
+        let leftThick = jambRevealThickness(edgeCol: lCol, stepOutward: -1, jambDepth: leftJambZ)
+        let rightThick = jambRevealThickness(edgeCol: rCol, stepOutward: 1, jambDepth: rightJambZ)
+        let measuredThickness: Float? = {
+            if let l = leftThick, let r = rightThick { return max(l, r) }
+            return leftThick ?? rightThick
+        }()
+
         let nxL = (Float(lCol) + 0.5) / Float(width)
         let nxR = (Float(rCol) + 0.5) / Float(width)
         let nyT = (Float(resolvedTopRow) + 0.5) / Float(height)
         let nyB = (Float(resolvedBotRow) + 0.5) / Float(height)
+
+        let tl = unprojectDepthPixel(gx: lCol, gy: resolvedTopRow, width: width, height: height, depthMeters: avgJambDist, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let tr = unprojectDepthPixel(gx: rCol, gy: resolvedTopRow, width: width, height: height, depthMeters: avgJambDist, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let br = unprojectDepthPixel(gx: rCol, gy: resolvedBotRow, width: width, height: height, depthMeters: avgJambDist, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let bl = unprojectDepthPixel(gx: lCol, gy: resolvedBotRow, width: width, height: height, depthMeters: avgJambDist, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let cornersWorld = [tl, tr, br, bl]
+        let quadMetrics = computeQuadMetrics(cornersWorld)
 
         return LiveTargetMeasurement(
             kind: .doorway,
             label: "Doorway Opening",
             widthMeters: clearWidth,
             heightMeters: clearHeight,
+            thicknessMeters: measuredThickness,
             areaSqMeters: clearWidth * clearHeight,
             distanceMeters: avgJambDist,
             surfaceAngleDeg: 90.0,
             confidence: (topHeaderY != nil) ? 0.92 : 0.78,
+            cornerAnglesDeg: quadMetrics.cornerAngles,
+            edgeLengthsMeters: quadMetrics.edgeLengths,
             cornerScreenPoints: [
                 SIMD2<Float>(nxL, nyT),
                 SIMD2<Float>(nxR, nyT),
                 SIMD2<Float>(nxR, nyB),
                 SIMD2<Float>(nxL, nyB)
             ],
-            worldCenter: 0.5 * (lWorld + rWorld)
+            worldCenter: 0.5 * (lWorld + rWorld),
+            worldCorners: cornersWorld
         )
     }
 

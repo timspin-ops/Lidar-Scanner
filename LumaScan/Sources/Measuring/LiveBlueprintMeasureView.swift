@@ -73,7 +73,50 @@ struct LiveBlueprintMeasureView: View {
         Canvas { context, size in
             let u = manager.unit
 
-            // 1. Live Target Bounding Quad & Dimension Leaders (Doorway, Door, Wall, Object)
+            // 1. Multi-Feature Scene Scan Quads (other doors, walls & surfaces visible simultaneously)
+            for feat in manager.sceneFeatures where feat.cornerScreenPoints.count >= 4 {
+                let fPts = feat.cornerScreenPoints.map {
+                    CGPoint(x: CGFloat($0.x) * size.width, y: CGFloat($0.y) * size.height)
+                }
+                var poly = Path()
+                poly.move(to: fPts[0])
+                for i in 1..<fPts.count { poly.addLine(to: fPts[i]) }
+                poly.closeSubpath()
+
+                context.fill(poly, with: .color(Color.cyan.opacity(0.05)))
+                context.stroke(poly, with: .color(Color.cyan.opacity(0.55)), lineWidth: 1.4)
+
+                let cx = 0.25 * (fPts[0].x + fPts[1].x + fPts[2].x + fPts[3].x)
+                let cy = 0.25 * (fPts[0].y + fPts[1].y + fPts[2].y + fPts[3].y)
+                let sq = feat.isSquare90 ? " 90°" : ""
+                drawCADPill(
+                    in: &context,
+                    text: "\(feat.kind.rawValue)\(sq) · \(u.formatLength(feat.widthMeters)) × \(u.formatLength(feat.heightMeters))",
+                    at: CGPoint(x: cx, y: cy),
+                    textColor: .white,
+                    borderColor: .cyan.opacity(0.65),
+                    fontSize: 12
+                )
+            }
+
+            // 2. User-Locked Persistent Blueprint Features
+            for locked in manager.lockedFeatures where locked.projectedCorners.count >= 4 {
+                let lPts = locked.projectedCorners.map {
+                    CGPoint(x: CGFloat($0.x) * size.width, y: CGFloat($0.y) * size.height)
+                }
+                drawMeasuredQuad(
+                    in: &context,
+                    pts: lPts,
+                    measurement: locked.measurement,
+                    unit: u,
+                    boxColor: .mint,
+                    size: size,
+                    isPrimary: true,
+                    badgePrefix: "LOCKED · "
+                )
+            }
+
+            // 3. Live Crosshair Target Bounding Quad (All Vertices, Edge Lengths, Thickness & 90° Frame Status)
             if let target = manager.targetMeasurement, target.cornerScreenPoints.count >= 4 {
                 let pts = target.cornerScreenPoints.map {
                     CGPoint(x: CGFloat($0.x) * size.width, y: CGFloat($0.y) * size.height)
@@ -81,40 +124,19 @@ struct LiveBlueprintMeasureView: View {
                 let boxColor: Color = (target.kind == .doorway || target.kind == .door || target.kind == .window)
                     ? Color(red: 1.0, green: 0.78, blue: 0.22)
                     : .cyan
-
-                var poly = Path()
-                poly.move(to: pts[0])
-                for i in 1..<pts.count { poly.addLine(to: pts[i]) }
-                poly.closeSubpath()
-
-                context.fill(poly, with: .color(boxColor.opacity(0.08)))
-                context.stroke(poly, with: .color(boxColor.opacity(0.85)), lineWidth: 1.8)
-
-                // Draw Width label near top edge & Height label near right edge
-                let topMid = CGPoint(x: 0.5 * (pts[0].x + pts[1].x), y: max(95, min(pts[0].y, pts[1].y) - 14))
-                let rightMid = CGPoint(x: min(size.width - 42, max(pts[1].x, pts[2].x) + 4), y: 0.5 * (pts[1].y + pts[2].y))
-
-                let wBadge = Text("W: \(u.formatLength(target.widthMeters))")
-                    .font(.system(size: 10, weight: .black, design: .monospaced))
-                    .foregroundColor(boxColor)
-                context.draw(wBadge, at: topMid)
-
-                let hBadge = Text("H: \(u.formatLength(target.heightMeters))")
-                    .font(.system(size: 10, weight: .black, design: .monospaced))
-                    .foregroundColor(boxColor)
-                context.draw(hBadge, at: rightMid)
-
-                let areaCenter = CGPoint(
-                    x: 0.25 * (pts[0].x + pts[1].x + pts[2].x + pts[3].x),
-                    y: max(120, 0.25 * (pts[0].y + pts[1].y + pts[2].y + pts[3].y) - 28)
+                drawMeasuredQuad(
+                    in: &context,
+                    pts: pts,
+                    measurement: target,
+                    unit: u,
+                    boxColor: boxColor,
+                    size: size,
+                    isPrimary: true,
+                    badgePrefix: ""
                 )
-                let areaText = Text("\(target.kind.rawValue) · \(u.formatArea(target.areaSqMeters))")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.white)
-                context.draw(areaText, at: areaCenter)
             }
 
-            // 2. Pinned Laser Tape Points, Segments, Angles & Shaded Polygon Area
+            // 4. Pinned Laser Tape Points, Segments, Angles & Shaded Polygon Area
             let pinScreenPts: [CGPoint?] = manager.pinnedPoints.map { p in
                 guard let sp = p.screenPosition else { return nil }
                 return CGPoint(x: CGFloat(sp.x) * size.width, y: CGFloat(sp.y) * size.height)
@@ -131,10 +153,14 @@ struct LiveBlueprintMeasureView: View {
                 if let polyArea = manager.pinnedSummary.polygonAreaSqMeters {
                     let cx = valid.map(\.x).reduce(0, +) / CGFloat(valid.count)
                     let cy = valid.map(\.y).reduce(0, +) / CGFloat(valid.count)
-                    let areaTxt = Text("AREA \(u.formatArea(polyArea))")
-                        .font(.system(size: 12, weight: .black, design: .monospaced))
-                        .foregroundColor(.mint)
-                    context.draw(areaTxt, at: CGPoint(x: cx, y: cy))
+                    drawCADPill(
+                        in: &context,
+                        text: "AREA \(u.formatArea(polyArea))",
+                        at: CGPoint(x: cx, y: cy),
+                        textColor: .mint,
+                        borderColor: .mint,
+                        fontSize: 15
+                    )
                 }
             }
 
@@ -145,49 +171,188 @@ struct LiveBlueprintMeasureView: View {
                 var line = Path()
                 line.move(to: a)
                 line.addLine(to: b)
-                context.stroke(line, with: .color(Color.white), lineWidth: 2.2)
+                context.stroke(line, with: .color(Color.white), lineWidth: 2.6)
 
-                let mid = CGPoint(x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) - 10)
-                let segTxt = Text(u.formatLength(seg.lengthMeters))
-                    .font(.system(size: 10, weight: .black, design: .monospaced))
-                    .foregroundColor(.yellow)
-                context.draw(segTxt, at: mid)
+                let mid = CGPoint(x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) - 14)
+                drawCADPill(
+                    in: &context,
+                    text: u.formatLength(seg.lengthMeters),
+                    at: mid,
+                    textColor: .yellow,
+                    borderColor: .yellow.opacity(0.75),
+                    fontSize: 14
+                )
             }
 
             for vAng in manager.pinnedSummary.vertexAngles {
                 guard let sp = vAng.vertex.screenPosition else { continue }
                 let pt = CGPoint(x: CGFloat(sp.x) * size.width, y: CGFloat(sp.y) * size.height)
-                let angTxt = Text("∠ \(u.formatAngle(vAng.angleDegrees))")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(.cyan)
-                context.draw(angTxt, at: CGPoint(x: pt.x, y: pt.y + 18))
+                let sq = abs(vAng.angleDegrees - 90.0) <= 3.5 ? " (90°)" : ""
+                drawCADPill(
+                    in: &context,
+                    text: "∠ \(u.formatAngle(vAng.angleDegrees))\(sq)",
+                    at: CGPoint(x: pt.x, y: pt.y + 22),
+                    textColor: .cyan,
+                    borderColor: .cyan.opacity(0.75),
+                    fontSize: 14
+                )
             }
 
             for pt in pinScreenPts.compactMap({ $0 }) {
-                let r: CGFloat = 6
+                let r: CGFloat = 7
                 context.fill(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)), with: .color(.cyan))
-                context.stroke(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)), with: .color(.white), lineWidth: 1.5)
+                context.stroke(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)), with: .color(.white), lineWidth: 1.8)
             }
 
-            // 3. Center Precision Laser Crosshair
+            // 5. Center Precision Laser Crosshair
             let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-            let ringR: CGFloat = 18
+            let ringR: CGFloat = 20
             context.stroke(
                 Path(ellipseIn: CGRect(x: center.x - ringR, y: center.y - ringR, width: ringR * 2, height: ringR * 2)),
-                with: .color((manager.targetMeasurement != nil ? Color.cyan : Color.white).opacity(0.85)),
-                lineWidth: 1.5
+                with: .color((manager.targetMeasurement != nil ? Color.cyan : Color.white).opacity(0.88)),
+                lineWidth: 1.8
             )
             context.fill(
-                Path(ellipseIn: CGRect(x: center.x - 3, y: center.y - 3, width: 6, height: 6)),
+                Path(ellipseIn: CGRect(x: center.x - 3.5, y: center.y - 3.5, width: 7, height: 7)),
                 with: .color(.white)
             )
             if let dist = manager.crosshairDistanceMeters {
-                let dTxt = Text(u.formatLength(dist))
-                    .font(.system(size: 11, weight: .black, design: .monospaced))
-                    .foregroundColor(.white)
-                context.draw(dTxt, at: CGPoint(x: center.x, y: center.y + 30))
+                drawCADPill(
+                    in: &context,
+                    text: u.formatLength(dist),
+                    at: CGPoint(x: center.x, y: center.y + 38),
+                    textColor: .white,
+                    borderColor: .cyan.opacity(0.7),
+                    fontSize: 14
+                )
             }
         }
+    }
+
+    private func drawMeasuredQuad(
+        in context: inout GraphicsContext,
+        pts: [CGPoint],
+        measurement: LiveTargetMeasurement,
+        unit u: MeasurementUnit,
+        boxColor: Color,
+        size: CGSize,
+        isPrimary: Bool,
+        badgePrefix: String
+    ) {
+        var poly = Path()
+        poly.move(to: pts[0])
+        for i in 1..<pts.count { poly.addLine(to: pts[i]) }
+        poly.closeSubpath()
+
+        context.fill(poly, with: .color(boxColor.opacity(0.10)))
+        context.stroke(poly, with: .color(boxColor.opacity(0.92)), lineWidth: 2.2)
+
+        // Vertex dots + exact interior corner angles (V1..V4)
+        for i in 0..<min(4, pts.count) {
+            let vp = pts[i]
+            let r: CGFloat = 5
+            context.fill(Path(ellipseIn: CGRect(x: vp.x - r, y: vp.y - r, width: r * 2, height: r * 2)), with: .color(boxColor))
+            context.stroke(Path(ellipseIn: CGRect(x: vp.x - r, y: vp.y - r, width: r * 2, height: r * 2)), with: .color(.white), lineWidth: 1.2)
+
+            if i < measurement.cornerAnglesDeg.count {
+                let deg = measurement.cornerAnglesDeg[i]
+                let isRight = abs(deg - 90.0) <= 3.5
+                let xShift: CGFloat = (i == 0 || i == 3) ? 26 : -26
+                let yShift: CGFloat = (i < 2) ? 18 : -18
+                let badgePos = CGPoint(
+                    x: min(size.width - 42, max(42, vp.x + xShift)),
+                    y: min(size.height - 160, max(105, vp.y + yShift))
+                )
+                drawCADPill(
+                    in: &context,
+                    text: "V\(i + 1) \(u.formatAngle(deg))\(isRight ? " ✓" : "")",
+                    at: badgePos,
+                    textColor: isRight ? .mint : .white,
+                    borderColor: boxColor.opacity(0.8),
+                    fontSize: 12
+                )
+            }
+        }
+
+        // Large high-contrast W & H dimension pills
+        let topMid = CGPoint(
+            x: max(70, min(size.width - 70, 0.5 * (pts[0].x + pts[1].x))),
+            y: max(112, min(pts[0].y, pts[1].y) - 20)
+        )
+        let rightMid = CGPoint(
+            x: min(size.width - 62, max(pts[1].x, pts[2].x) - 10),
+            y: max(145, min(size.height - 170, 0.5 * (pts[1].y + pts[2].y)))
+        )
+
+        drawCADPill(
+            in: &context,
+            text: "W: \(u.formatLength(measurement.widthMeters))",
+            at: topMid,
+            textColor: boxColor,
+            borderColor: boxColor,
+            fontSize: 15
+        )
+
+        drawCADPill(
+            in: &context,
+            text: "H: \(u.formatLength(measurement.heightMeters))",
+            at: rightMid,
+            textColor: boxColor,
+            borderColor: boxColor,
+            fontSize: 15
+        )
+
+        // Center architectural readout + 90° Frame Status + Thickness
+        let areaCenter = CGPoint(
+            x: max(90, min(size.width - 90, 0.25 * (pts[0].x + pts[1].x + pts[2].x + pts[3].x))),
+            y: max(145, min(size.height - 180, 0.25 * (pts[0].y + pts[1].y + pts[2].y + pts[3].y) - 12))
+        )
+        let squareTag = measurement.isSquare90 ? " · 90° SQUARE FRAME" : ""
+        let thickTag = measurement.thicknessMeters.map { " · THICK \(u.formatLength($0))" } ?? ""
+        drawCADPill(
+            in: &context,
+            text: "\(badgePrefix)\(measurement.kind.rawValue)\(squareTag)\(thickTag)",
+            at: CGPoint(x: areaCenter.x, y: areaCenter.y - 22),
+            textColor: measurement.isSquare90 ? .mint : .white,
+            borderColor: boxColor,
+            fontSize: 13
+        )
+        drawCADPill(
+            in: &context,
+            text: "AREA: \(u.formatArea(measurement.areaSqMeters))",
+            at: CGPoint(x: areaCenter.x, y: areaCenter.y + 8),
+            textColor: .white,
+            borderColor: boxColor.opacity(0.85),
+            fontSize: 15
+        )
+    }
+
+    private func drawCADPill(
+        in context: inout GraphicsContext,
+        text: String,
+        at point: CGPoint,
+        textColor: Color,
+        borderColor: Color,
+        fontSize: CGFloat = 14
+    ) {
+        let resolved = context.resolve(
+            Text(text)
+                .font(.system(size: fontSize, weight: .black, design: .monospaced))
+                .foregroundColor(textColor)
+        )
+        let textSize = resolved.measure(in: CGSize(width: 420, height: 60))
+        let padX: CGFloat = 8
+        let padY: CGFloat = 4
+        let rect = CGRect(
+            x: point.x - (textSize.width * 0.5 + padX),
+            y: point.y - (textSize.height * 0.5 + padY),
+            width: textSize.width + padX * 2,
+            height: textSize.height + padY * 2
+        )
+        let bg = Path(roundedRect: rect, cornerRadius: 7)
+        context.fill(bg, with: .color(Color(red: 0.025, green: 0.045, blue: 0.095).opacity(0.88)))
+        context.stroke(bg, with: .color(borderColor.opacity(0.85)), lineWidth: 1.1)
+        context.draw(resolved, at: point)
     }
 
     // MARK: - Top HUD Controls
@@ -297,27 +462,45 @@ struct LiveBlueprintMeasureView: View {
                 metricCell(title: t?.kind.rawValue ?? "TARGET", value: t != nil ? u.formatLength(t!.distanceMeters) : "—", accent: .white)
                 metricCell(title: "WIDTH", value: t != nil ? u.formatLength(t!.widthMeters) : "—", accent: .cyan)
                 metricCell(title: "HEIGHT", value: t != nil ? u.formatLength(t!.heightMeters) : "—", accent: .cyan)
-                metricCell(title: "AREA", value: t != nil ? u.formatArea(t!.areaSqMeters) : "—", accent: Color(red: 0.98, green: 0.78, blue: 0.22))
-                metricCell(title: "TILT", value: t != nil ? u.formatAngle(t!.surfaceAngleDeg) : "—", accent: .mint)
+                if let thick = t?.thicknessMeters {
+                    metricCell(title: "THICK", value: u.formatLength(thick), accent: .orange)
+                } else {
+                    metricCell(title: "AREA", value: t != nil ? u.formatArea(t!.areaSqMeters) : "—", accent: Color(red: 0.98, green: 0.78, blue: 0.22))
+                }
+                metricCell(title: (t?.isSquare90 == true) ? "FRAME" : "TILT", value: (t?.isSquare90 == true) ? "90° SQ" : (t != nil ? u.formatAngle(t!.surfaceAngleDeg) : "—"), accent: .mint)
             }
 
             // Pinned tape / polygon area summary when pins exist
-            if !manager.pinnedPoints.isEmpty {
+            if !manager.pinnedPoints.isEmpty || !manager.lockedFeatures.isEmpty {
                 HStack(spacing: 10) {
-                    Text("PINS: \(manager.pinnedPoints.count)")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.7))
-
-                    Text("TOTAL: \(u.formatLength(p.totalLengthMeters))")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.yellow)
-
-                    if let polyArea = p.polygonAreaSqMeters {
-                        Text("AREA: \(u.formatArea(polyArea))")
-                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                    if !manager.lockedFeatures.isEmpty {
+                        Text("LOCKED: \(manager.lockedFeatures.count)")
+                            .font(.system(size: 11, weight: .black, design: .monospaced))
                             .foregroundStyle(.mint)
                     }
+                    if !manager.pinnedPoints.isEmpty {
+                        Text("PINS: \(manager.pinnedPoints.count)")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.75))
+
+                        Text("TOTAL: \(u.formatLength(p.totalLengthMeters))")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.yellow)
+
+                        if let polyArea = p.polygonAreaSqMeters {
+                            Text("AREA: \(u.formatArea(polyArea))")
+                                .font(.system(size: 11, weight: .black, design: .monospaced))
+                                .foregroundStyle(.mint)
+                        }
+                    }
                     Spacer()
+                    if !manager.lockedFeatures.isEmpty {
+                        Button("Clear Locks") {
+                            manager.clearLockedFeatures()
+                        }
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.orange)
+                    }
                 }
                 .padding(.horizontal, 4)
             }
@@ -334,6 +517,20 @@ struct LiveBlueprintMeasureView: View {
                         .frame(height: 42)
                         .background(Color.cyan)
                         .clipShape(RoundedRectangle(cornerRadius: 11))
+                }
+
+                if manager.targetMeasurement != nil {
+                    Button {
+                        manager.lockCurrentTargetToBlueprint()
+                    } label: {
+                        Label("Lock Target", systemImage: "bookmark.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 12)
+                            .frame(height: 42)
+                            .background(Color.mint)
+                            .clipShape(RoundedRectangle(cornerRadius: 11))
+                    }
                 }
 
                 if manager.pinnedPoints.count >= 3 {
@@ -387,19 +584,19 @@ struct LiveBlueprintMeasureView: View {
     private func metricCell(title: String, value: String, accent: Color) -> some View {
         VStack(spacing: 3) {
             Text(title)
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.55))
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.65))
                 .lineLimit(1)
             Text(value)
-                .font(.system(size: 11, weight: .black, design: .monospaced))
+                .font(.system(size: 14, weight: .black, design: .monospaced))
                 .foregroundStyle(accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
-        .background(Color.white.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 }
 

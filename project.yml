@@ -55,7 +55,6 @@ targets:
       - sdk: ModelIO.framework
       - sdk: QuickLook.framework
       - sdk: Accelerate.framework
-      - sdk: CoreMotion.framework
     scheme:
       testTargets:
         - LumaScanTests

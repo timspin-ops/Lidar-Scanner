@@ -77,12 +77,26 @@ struct LiveTargetMeasurement: Equatable, Sendable {
     var label: String
     var widthMeters: Float
     var heightMeters: Float
+    var thicknessMeters: Float? = nil
     var areaSqMeters: Float
     var distanceMeters: Float
     var surfaceAngleDeg: Float
     var confidence: Float
+    var cornerAnglesDeg: [Float] = [90, 90, 90, 90]
+    var edgeLengthsMeters: [Float] = []
     var cornerScreenPoints: [SIMD2<Float>]
     var worldCenter: SIMD3<Float>
+    var worldCorners: [SIMD3<Float>] = []
+
+    var isSquare90: Bool {
+        cornerAnglesDeg.count == 4 && cornerAnglesDeg.allSatisfy { abs($0 - 90.0) <= 3.5 }
+    }
+}
+
+struct LockedBlueprintFeature: Identifiable, Equatable, Sendable {
+    let id: UUID
+    var measurement: LiveTargetMeasurement
+    var projectedCorners: [SIMD2<Float>]
 }
 
 struct StairMeasurement: Equatable, Sendable {

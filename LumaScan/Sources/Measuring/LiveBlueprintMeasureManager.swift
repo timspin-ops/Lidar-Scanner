@@ -14,6 +14,8 @@ private final class MeasurePipelineBridge: @unchecked Sendable {
     var latestCrosshairDist: Float?
     var latestCrosshairAngle: Float?
     var smoothedTarget: LiveTargetMeasurement?
+    var targetLastSeenTimestamp: TimeInterval = 0
+    var lockedSnapshots: [(id: UUID, measurement: LiveTargetMeasurement)] = []
     var pinnedIDsAndPositions: [(id: UUID, worldPos: SIMD3<Float>)] = []
 }
 
@@ -34,6 +36,8 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
     @Published private(set) var crosshairDistanceMeters: Float?
     @Published private(set) var crosshairSurfaceAngleDeg: Float?
     @Published private(set) var targetMeasurement: LiveTargetMeasurement?
+    @Published private(set) var sceneFeatures: [LiveTargetMeasurement] = []
+    @Published private(set) var lockedFeatures: [LockedBlueprintFeature] = []
     @Published private(set) var stairMeasurement: StairMeasurement?
     @Published private(set) var cornerAngle: CornerAngleMeasurement?
     @Published private(set) var pinnedPoints: [PinnedPoint] = []
@@ -186,6 +190,30 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         syncPinnedState()
     }
 
+    func lockCurrentTargetToBlueprint() {
+        guard let current = targetMeasurement else { return }
+        let entry = LockedBlueprintFeature(
+            id: UUID(),
+            measurement: current,
+            projectedCorners: current.cornerScreenPoints
+        )
+        lockedFeatures.append(entry)
+        syncLockedFeaturesBridge()
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+    }
+
+    func clearLockedFeatures() {
+        lockedFeatures.removeAll()
+        syncLockedFeaturesBridge()
+    }
+
+    private func syncLockedFeaturesBridge() {
+        let items = lockedFeatures.map { ($0.id, $0.measurement) }
+        bridge.lock.lock()
+        bridge.lockedSnapshots = items
+        bridge.lock.unlock()
+    }
+
     private func syncPinnedState() {
         pinnedSummary = LiveMeasurementAnalyzer.computePinnedSummary(
             points: pinnedPoints,
@@ -203,19 +231,49 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             label: "Doorway Opening",
             widthMeters: 0.84,
             heightMeters: 2.04,
+            thicknessMeters: 0.14,
             areaSqMeters: 1.71,
             distanceMeters: 1.65,
             surfaceAngleDeg: 90.0,
             confidence: 0.92,
+            cornerAnglesDeg: [90, 90, 90, 90],
+            edgeLengthsMeters: [0.84, 2.04, 0.84, 2.04],
             cornerScreenPoints: [
                 SIMD2<Float>(0.30, 0.18),
                 SIMD2<Float>(0.70, 0.18),
                 SIMD2<Float>(0.70, 0.72),
                 SIMD2<Float>(0.30, 0.72)
             ],
-            worldCenter: SIMD3<Float>(0, 0, -1.65)
+            worldCenter: SIMD3<Float>(0, 0, -1.65),
+            worldCorners: [
+                SIMD3<Float>(-0.42, 1.02, -1.65),
+                SIMD3<Float>(0.42, 1.02, -1.65),
+                SIMD3<Float>(0.42, -1.02, -1.65),
+                SIMD3<Float>(-0.42, -1.02, -1.65)
+            ]
+        )
+        let adjacentWall = LiveTargetMeasurement(
+            kind: .wall,
+            label: "Wall Surface",
+            widthMeters: 1.35,
+            heightMeters: 2.40,
+            thicknessMeters: nil,
+            areaSqMeters: 3.24,
+            distanceMeters: 1.85,
+            surfaceAngleDeg: 90.0,
+            confidence: 0.88,
+            cornerAnglesDeg: [90, 90, 90, 90],
+            edgeLengthsMeters: [1.35, 2.40, 1.35, 2.40],
+            cornerScreenPoints: [
+                SIMD2<Float>(0.06, 0.15),
+                SIMD2<Float>(0.27, 0.17),
+                SIMD2<Float>(0.27, 0.75),
+                SIMD2<Float>(0.06, 0.77)
+            ],
+            worldCenter: SIMD3<Float>(-1.1, 0, -1.85)
         )
         targetMeasurement = simTarget
+        sceneFeatures = [adjacentWall]
         crosshairDistanceMeters = 1.65
         crosshairSurfaceAngleDeg = 90.0
     }
@@ -384,6 +442,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         // 1. Always keep pinned laser points projected smoothly to current 2D portrait viewport (30+ fps)
         bridge.lock.lock()
         let pinsToProject = bridge.pinnedIDsAndPositions
+        let lockedToProject = bridge.lockedSnapshots
         let frozen = bridge.isFrozen
         let shouldAnalyze = !frozen && (frame.timestamp - bridge.lastAnalyzeTimestamp) >= 0.065
         if shouldAnalyze {
@@ -401,10 +460,20 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             }
         }
 
+        var projectedLocked: [UUID: [SIMD2<Float>]] = [:]
+        for item in lockedToProject {
+            let corners = item.measurement.worldCorners
+            guard corners.count == 4 else { continue }
+            projectedLocked[item.id] = corners.map { wp in
+                let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: projSize)
+                return SIMD2<Float>(Float(sp.x / 1000.0), Float(sp.y / 1000.0))
+            }
+        }
+
         guard shouldAnalyze else {
-            if !projectedPins.isEmpty {
+            if !projectedPins.isEmpty || !projectedLocked.isEmpty {
                 Task { @MainActor [weak self] in
-                    self?.applyProjectedPins(projectedPins)
+                    self?.applyProjectedPins(projectedPins, projectedLocked: projectedLocked)
                 }
             }
             return
@@ -477,22 +546,51 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         // Wall corner / slope angle
         let corner = LiveMeasurementAnalyzer.detectCornerAngle(planes: planes, cameraTransform: camT)
 
+        // Multi-feature simultaneous scene scan from visible ARKit planes (up to 5 features)
+        let extraFeatures = collectVisibleSceneFeatures(
+            planes: planes,
+            primaryTarget: target,
+            cameraTransform: camT,
+            cam: cam,
+            projSize: projSize
+        )
+
         bridge.lock.lock()
         bridge.latestCrosshairWorld = centerWorld ?? target?.worldCenter
         bridge.latestCrosshairDist = centerDist ?? target?.distanceMeters
         bridge.latestCrosshairAngle = target?.surfaceAngleDeg
 
         if var newTarget = target, let prev = bridge.smoothedTarget, prev.kind == newTarget.kind {
-            let a: Float = 0.35
+            // Smooth temporal damping (0.16) so boxes stay rock-steady when scanning live
+            let a: Float = 0.16
             newTarget.widthMeters = prev.widthMeters * (1 - a) + newTarget.widthMeters * a
             newTarget.heightMeters = prev.heightMeters * (1 - a) + newTarget.heightMeters * a
             newTarget.areaSqMeters = newTarget.widthMeters * newTarget.heightMeters
             newTarget.distanceMeters = prev.distanceMeters * (1 - a) + newTarget.distanceMeters * a
             newTarget.surfaceAngleDeg = prev.surfaceAngleDeg * (1 - a) + newTarget.surfaceAngleDeg * a
+            if let nt = newTarget.thicknessMeters, let pt = prev.thicknessMeters {
+                newTarget.thicknessMeters = pt * (1 - a) + nt * a
+            } else {
+                newTarget.thicknessMeters = newTarget.thicknessMeters ?? prev.thicknessMeters
+            }
             bridge.smoothedTarget = newTarget
+            bridge.targetLastSeenTimestamp = frame.timestamp
             target = newTarget
+        } else if let fresh = target {
+            bridge.smoothedTarget = fresh
+            bridge.targetLastSeenTimestamp = frame.timestamp
+        } else if let held = bridge.smoothedTarget, (frame.timestamp - bridge.targetLastSeenTimestamp) < 0.55 {
+            // 0.55s hysteresis hold grace prevents flickering if hand wobbles off an edge
+            var reprojected = held
+            if held.worldCorners.count == 4 {
+                reprojected.cornerScreenPoints = held.worldCorners.map { wp in
+                    let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: projSize)
+                    return SIMD2<Float>(Float(sp.x / 1000.0), Float(sp.y / 1000.0))
+                }
+            }
+            target = reprojected
         } else {
-            bridge.smoothedTarget = target
+            bridge.smoothedTarget = nil
         }
         bridge.lock.unlock()
 
@@ -501,10 +599,12 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         let finalTarget = target
         let statusText: String = {
             if let stairs {
-                return "Staircase detected · \(stairs.stepCount) steps"
+                return "Staircase · \(stairs.stepCount) steps"
             }
             if let t = finalTarget {
-                return "\(t.label) locked"
+                let sq = t.isSquare90 ? " · 90° SQUARE" : ""
+                let multi = extraFeatures.isEmpty ? "" : " · +\(extraFeatures.count) IN VIEW"
+                return "\(t.label)\(sq)\(multi)"
             }
             return "Aim at a doorway, wall, stairs, or surface"
         }()
@@ -514,24 +614,68 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             self.crosshairDistanceMeters = finalDist
             self.crosshairSurfaceAngleDeg = finalAngle
             self.targetMeasurement = finalTarget
+            self.sceneFeatures = extraFeatures
             self.stairMeasurement = stairs
             self.cornerAngle = corner
             self.trackingMessage = statusText
-            self.applyProjectedPins(projectedPins)
+            self.applyProjectedPins(projectedPins, projectedLocked: projectedLocked)
         }
     }
 
-    private func applyProjectedPins(_ projectedPins: [UUID: SIMD2<Float>]) {
-        guard !projectedPins.isEmpty, !pinnedPoints.isEmpty else { return }
-        for idx in 0..<pinnedPoints.count {
-            if let pt = projectedPins[pinnedPoints[idx].id] {
-                pinnedPoints[idx].screenPosition = pt
+    private func applyProjectedPins(
+        _ projectedPins: [UUID: SIMD2<Float>],
+        projectedLocked: [UUID: [SIMD2<Float>]] = [:]
+    ) {
+        if !projectedPins.isEmpty && !pinnedPoints.isEmpty {
+            for idx in 0..<pinnedPoints.count {
+                if let pt = projectedPins[pinnedPoints[idx].id] {
+                    pinnedPoints[idx].screenPosition = pt
+                }
+            }
+            pinnedSummary = LiveMeasurementAnalyzer.computePinnedSummary(
+                points: pinnedPoints,
+                closePolygon: closePolygon
+            )
+        }
+        if !projectedLocked.isEmpty && !lockedFeatures.isEmpty {
+            for idx in 0..<lockedFeatures.count {
+                if let corners = projectedLocked[lockedFeatures[idx].id] {
+                    lockedFeatures[idx].projectedCorners = corners
+                }
             }
         }
-        pinnedSummary = LiveMeasurementAnalyzer.computePinnedSummary(
-            points: pinnedPoints,
-            closePolygon: closePolygon
-        )
+    }
+
+    nonisolated private func collectVisibleSceneFeatures(
+        planes: [MeasuredPlaneInput],
+        primaryTarget: LiveTargetMeasurement?,
+        cameraTransform: simd_float4x4,
+        cam: ARCamera,
+        projSize: CGSize
+    ) -> [LiveTargetMeasurement] {
+        let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
+        let camForward = -SIMD3<Float>(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
+
+        var candidates: [(dist: Float, feature: LiveTargetMeasurement)] = []
+        for p in planes {
+            let delta = p.center - camPos
+            let dist = simd_length(delta)
+            guard dist > 0.35 && dist < 5.2 else { continue }
+            guard simd_dot(delta / dist, camForward) > 0.20 else { continue }
+            guard p.extent.x >= 0.20 && p.extent.y >= 0.20 else { continue }
+
+            // Skip plane if basically coincident with primary target
+            if let pt = primaryTarget, simd_length(p.center - pt.worldCenter) < 0.45 {
+                continue
+            }
+
+            let feat = buildPlaneMeasurement(plane: p, distance: dist, cam: cam, projSize: projSize)
+            if feat.cornerScreenPoints.contains(where: { $0.x >= 0.02 && $0.x <= 0.98 && $0.y >= 0.05 && $0.y <= 0.92 }) {
+                candidates.append((dist, feat))
+            }
+        }
+        candidates.sort { $0.dist < $1.dist }
+        return candidates.prefix(5).map(\.feature)
     }
 
     nonisolated private func raycastPlaneHit(
@@ -563,6 +707,15 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         }
 
         guard let plane = bestPlane else { return nil }
+        return buildPlaneMeasurement(plane: plane, distance: bestT, cam: cam, projSize: projSize)
+    }
+
+    nonisolated private func buildPlaneMeasurement(
+        plane: MeasuredPlaneInput,
+        distance: Float,
+        cam: ARCamera,
+        projSize: CGSize
+    ) -> LiveTargetMeasurement {
         let kind: LiveTargetKind
         let label: String
         switch plane.classification {
@@ -606,18 +759,23 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             return SIMD2<Float>(Float(sp.x / 1000.0), Float(sp.y / 1000.0))
         }
         let tiltDeg = acosf(min(1.0, abs(plane.normal.y))) * (180.0 / Float.pi)
+        let quadMetrics = LiveMeasurementAnalyzer.computeQuadMetrics(cWorlds)
 
         return LiveTargetMeasurement(
             kind: kind,
             label: label,
             widthMeters: widthM,
             heightMeters: heightM,
+            thicknessMeters: nil,
             areaSqMeters: widthM * heightM,
-            distanceMeters: bestT,
+            distanceMeters: distance,
             surfaceAngleDeg: tiltDeg,
             confidence: 0.90,
+            cornerAnglesDeg: quadMetrics.cornerAngles,
+            edgeLengthsMeters: quadMetrics.edgeLengths,
             cornerScreenPoints: corners2D,
-            worldCenter: plane.center
+            worldCenter: plane.center,
+            worldCorners: cWorlds
         )
     }
 

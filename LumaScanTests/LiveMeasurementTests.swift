@@ -124,4 +124,40 @@ final class LiveMeasurementTests: XCTestCase {
         XCTAssertEqual(MeasurementUnit.imperial.formatLength(1.8288), "6' 0\"")
         XCTAssertEqual(MeasurementUnit.imperial.formatArea(1.0), "10.8 ft²")
     }
+
+    func testDoorwayFrameThicknessAllVerticesAnd90DegreeSquareFlag() {
+        let w = 48
+        let h = 36
+        var grid = [Float](repeating: 3.8, count: w * h)
+
+        // Outer wall face at 1.85m, doorway jamb reveal depth at 2.00m (15 cm thick doorframe!)
+        for y in 0..<h {
+            for x in 0..<w {
+                if x < 14 || x >= 34 {
+                    grid[y * w + x] = 1.85
+                } else if x < 16 || x >= 32 || y < 6 || y >= 32 {
+                    grid[y * w + x] = 2.00
+                }
+            }
+        }
+
+        let target = LiveMeasurementAnalyzer.analyzeCrosshairDepth(
+            depths: grid,
+            width: w,
+            height: h,
+            fxNorm: 0.78,
+            fyNorm: 1.04,
+            cxNorm: 0.5,
+            cyNorm: 0.5,
+            cameraTransform: matrix_identity_float4x4
+        )
+
+        XCTAssertNotNil(target)
+        XCTAssertEqual(target?.kind, .doorway)
+        XCTAssertEqual(target?.thicknessMeters ?? 0, 0.15, accuracy: 0.03)
+        XCTAssertEqual(target?.edgeLengthsMeters.count, 4)
+        XCTAssertEqual(target?.cornerAnglesDeg.count, 4)
+        XCTAssertEqual(target?.worldCorners.count, 4)
+        XCTAssertTrue(target?.isSquare90 ?? false, "Rectangular doorway vertices should flag 90° SQUARE")
+    }
 }

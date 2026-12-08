@@ -145,7 +145,7 @@ struct ObjectCaptureProcessingView: View {
                     break
                 case .processingCancelled:
                     return
-                @unknown default:
+                default:
                     break
                 }
             }

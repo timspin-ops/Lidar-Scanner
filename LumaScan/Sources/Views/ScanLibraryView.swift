@@ -5,8 +5,9 @@ struct ScanLibraryView: View {
     @EnvironmentObject private var store: ScanStore
     @EnvironmentObject private var preferences: ScanPreferences
 
-    let onStartScan: (ScanMode) -> Void
+    let onStartScan: @MainActor (ScanMode) -> Void
     let onOpenScan: (ScanMetadata) -> Void
+    let onOpenSoundscape: @MainActor () -> Void
 
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
@@ -30,6 +31,7 @@ struct ScanLibraryView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     telemetryHeader
                     scanDashboardCard
+                    soundscapeBannerCard
 
                     galleryHeaderRow
 
@@ -354,6 +356,62 @@ struct ScanLibraryView: View {
         )
     }
 
+    private var soundscapeBannerCard: some View {
+        Button {
+            onOpenSoundscape()
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.cyan.opacity(0.28), Color.purple.opacity(0.32)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 46, height: 46)
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.cyan)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("SPATIAL SOUNDSCAPE")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                        Text("SYNTH")
+                            .font(.system(size: 8, weight: .black, design: .monospaced))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.cyan)
+                            .clipShape(Capsule())
+                    }
+                    Text("LiDAR Motion Synth · Upside-Down Theremin · Room Orchestra")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.cyan)
+            }
+            .padding(12)
+            .background(Color(red: 0.06, green: 0.075, blue: 0.105))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(Color.cyan.opacity(0.32), lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
     private var galleryHeaderRow: some View {
         HStack {
             Text("SAVED MODELS")
@@ -493,6 +551,7 @@ struct ScanLibraryView: View {
         }
     }
 
+    @MainActor
     private func launch(mode: ScanMode) {
         if LiDARScanManager.isLiDARAvailable || mode == .night {
             onStartScan(mode)

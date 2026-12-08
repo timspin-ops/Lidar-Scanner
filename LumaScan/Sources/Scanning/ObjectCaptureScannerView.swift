@@ -11,6 +11,7 @@ struct ObjectCaptureOutput: Equatable {
 }
 
 enum StudioObjectCaptureSupport {
+    @MainActor
     static var isSupported: Bool {
         #if !targetEnvironment(simulator)
         if #available(iOS 17.0, *) {
@@ -87,10 +88,9 @@ private final class ObjectCaptureController: ObservableObject {
 
     private var observerTasks: [Task<Void, Never>] = []
     private var didDeliverOutput = false
-    private let onCompletedCallback: (ObjectCaptureOutput) -> Void
+    private var onCompletedCallback: ((ObjectCaptureOutput) -> Void)?
 
-    init(onCompleted: @escaping (ObjectCaptureOutput) -> Void) {
-        self.onCompletedCallback = onCompleted
+    init() {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("LumaObjectCapture_\(scanID.uuidString)", isDirectory: true)
         self.sessionRootDir = base
@@ -98,7 +98,8 @@ private final class ObjectCaptureController: ObservableObject {
         self.checkpointDirectory = base.appendingPathComponent("Checkpoints", isDirectory: true)
     }
 
-    func start() {
+    func start(onCompleted: @escaping (ObjectCaptureOutput) -> Void) {
+        self.onCompletedCallback = onCompleted
         guard session == nil else { return }
         try? FileManager.default.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: checkpointDirectory, withIntermediateDirectories: true)
@@ -213,7 +214,7 @@ private final class ObjectCaptureController: ObservableObject {
         // Release camera & ARKit resources cleanly before starting PhotogrammetrySession
         stopObservers()
         session = nil
-        onCompletedCallback(output)
+        onCompletedCallback?(output)
     }
 
     private static func message(for feedback: Set<ObjectCaptureSession.Feedback>) -> String? {
@@ -243,19 +244,10 @@ private final class ObjectCaptureController: ObservableObject {
 }
 
 private struct DeviceObjectCaptureScannerView: View {
-    @StateObject private var controller: ObjectCaptureController
+    @StateObject private var controller = ObjectCaptureController()
+    let onCaptured: (ObjectCaptureOutput) -> Void
     let onCancel: () -> Void
     let onSwitchToFastLiDAR: () -> Void
-
-    init(
-        onCaptured: @escaping (ObjectCaptureOutput) -> Void,
-        onCancel: @escaping () -> Void,
-        onSwitchToFastLiDAR: @escaping () -> Void
-    ) {
-        _controller = StateObject(wrappedValue: ObjectCaptureController(onCompleted: onCaptured))
-        self.onCancel = onCancel
-        self.onSwitchToFastLiDAR = onSwitchToFastLiDAR
-    }
 
     var body: some View {
         ZStack {
@@ -282,7 +274,7 @@ private struct DeviceObjectCaptureScannerView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            controller.start()
+            controller.start(onCompleted: onCaptured)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false

@@ -12,6 +12,7 @@ struct RootView: View {
 
     @State private var selectedScan: ScanMetadata?
     @State private var activeSession: ActiveCaptureSession?
+    @State private var showSoundscape = false
     @State private var showSplash = true
 
     var body: some View {
@@ -26,6 +27,9 @@ struct RootView: View {
                     },
                     onOpenScan: { meta in
                         selectedScan = meta
+                    },
+                    onOpenSoundscape: {
+                        showSoundscape = true
                     }
                 )
                 .navigationDestination(item: $selectedScan) { meta in
@@ -46,6 +50,11 @@ struct RootView: View {
                 )
                 .environmentObject(store)
                 .environmentObject(preferences)
+            }
+            .fullScreenCover(isPresented: $showSoundscape) {
+                SpatialSoundscapeView {
+                    showSoundscape = false
+                }
             }
 
             if showSplash {

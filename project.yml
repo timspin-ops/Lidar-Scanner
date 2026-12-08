@@ -55,6 +55,7 @@ targets:
       - sdk: ModelIO.framework
       - sdk: QuickLook.framework
       - sdk: Accelerate.framework
+      - sdk: PhotosUI.framework
     scheme:
       testTargets:
         - LumaScanTests

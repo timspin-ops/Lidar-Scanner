@@ -674,7 +674,7 @@ enum LiveMeasurementAnalyzer {
                 if lu > 1e-4 && lv > 1e-4 {
                     let c = max(-1.0, min(1.0, simd_dot(u / lu, v / lv)))
                     let deg = acosf(c) * (180.0 / Float.pi)
-                    angles.append(PinnedVertexAngle(vertex: cur, angleDegrees: deg))
+                    angles.append(PinnedVertexAngle(vertex: cur, prev: prev, next: next, angleDegrees: deg))
                 }
             }
             if closePolygon {
@@ -688,7 +688,7 @@ enum LiveMeasurementAnalyzer {
                 if lu > 1e-4 && lv > 1e-4 {
                     let c = max(-1.0, min(1.0, simd_dot(u / lu, v / lv)))
                     let deg = acosf(c) * (180.0 / Float.pi)
-                    angles.append(PinnedVertexAngle(vertex: cur, angleDegrees: deg))
+                    angles.append(PinnedVertexAngle(vertex: cur, prev: prev, next: next, angleDegrees: deg))
                 }
             }
         }

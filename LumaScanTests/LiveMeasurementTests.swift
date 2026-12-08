@@ -112,6 +112,8 @@ final class LiveMeasurementTests: XCTestCase {
         XCTAssertEqual(summary.vertexAngles.count, 4)
         for v in summary.vertexAngles {
             XCTAssertEqual(v.angleDegrees, 90.0, accuracy: 0.2)
+            XCTAssertNotEqual(v.prev.id, v.vertex.id)
+            XCTAssertNotEqual(v.next.id, v.vertex.id)
         }
     }
 

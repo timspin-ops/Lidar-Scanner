@@ -29,9 +29,6 @@ struct LiveBlueprintMeasureView: View {
                 if let stairs = manager.stairMeasurement {
                     staircasePill(stairs)
                 }
-                if let corner = manager.cornerAngle {
-                    cornerAnglePill(corner)
-                }
                 Spacer()
                 bottomMeasurementConsole
             }
@@ -88,10 +85,9 @@ struct LiveBlueprintMeasureView: View {
 
                 let cx = 0.25 * (fPts[0].x + fPts[1].x + fPts[2].x + fPts[3].x)
                 let cy = 0.25 * (fPts[0].y + fPts[1].y + fPts[2].y + fPts[3].y)
-                let sq = feat.isSquare90 ? " 90°" : ""
                 drawCADPill(
                     in: &context,
-                    text: "\(feat.kind.rawValue)\(sq) · \(u.formatLength(feat.widthMeters)) × \(u.formatLength(feat.heightMeters))",
+                    text: "\(feat.kind.rawValue) · \(u.formatLength(feat.widthMeters)) × \(u.formatLength(feat.heightMeters))",
                     at: CGPoint(x: cx, y: cy),
                     textColor: .white,
                     borderColor: .cyan.opacity(0.65),
@@ -185,16 +181,45 @@ struct LiveBlueprintMeasureView: View {
             }
 
             for vAng in manager.pinnedSummary.vertexAngles {
-                guard let sp = vAng.vertex.screenPosition else { continue }
+                guard let sp = vAng.vertex.screenPosition,
+                      let spPrev = vAng.prev.screenPosition,
+                      let spNext = vAng.next.screenPosition else { continue }
                 let pt = CGPoint(x: CGFloat(sp.x) * size.width, y: CGFloat(sp.y) * size.height)
-                let sq = abs(vAng.angleDegrees - 90.0) <= 3.5 ? " (90°)" : ""
-                drawCADPill(
+                let ptPrev = CGPoint(x: CGFloat(spPrev.x) * size.width, y: CGFloat(spPrev.y) * size.height)
+                let ptNext = CGPoint(x: CGFloat(spNext.x) * size.width, y: CGFloat(spNext.y) * size.height)
+                drawProtractorAngleArc(
                     in: &context,
-                    text: "∠ \(u.formatAngle(vAng.angleDegrees))\(sq)",
-                    at: CGPoint(x: pt.x, y: pt.y + 22),
-                    textColor: .cyan,
-                    borderColor: .cyan.opacity(0.75),
-                    fontSize: 14
+                    vertex: pt,
+                    prev: ptPrev,
+                    next: ptNext,
+                    angleDegrees: vAng.angleDegrees,
+                    accentColor: .cyan
+                )
+            }
+
+            if let corner = manager.cornerAngle {
+                let cp = CGPoint(
+                    x: CGFloat(corner.screenPoint.x) * size.width,
+                    y: CGFloat(corner.screenPoint.y) * size.height
+                )
+                let sweepRad = CGFloat(max(5.0, min(175.0, corner.angleDegrees)) * (.pi / 180.0))
+                let halfSweep = sweepRad * 0.5
+                let baseDir: CGFloat = -.pi * 0.5
+                let armLen: CGFloat = 54.0
+                let armA = CGPoint(x: cp.x + cos(baseDir - halfSweep) * armLen, y: cp.y + sin(baseDir - halfSweep) * armLen)
+                let armB = CGPoint(x: cp.x + cos(baseDir + halfSweep) * armLen, y: cp.y + sin(baseDir + halfSweep) * armLen)
+                var armsPath = Path()
+                armsPath.move(to: armA)
+                armsPath.addLine(to: cp)
+                armsPath.addLine(to: armB)
+                context.stroke(armsPath, with: .color(Color.cyan.opacity(0.70)), lineWidth: 1.6)
+                drawProtractorAngleArc(
+                    in: &context,
+                    vertex: cp,
+                    prev: armA,
+                    next: armB,
+                    angleDegrees: corner.angleDegrees,
+                    accentColor: .cyan
                 )
             }
 
@@ -247,7 +272,7 @@ struct LiveBlueprintMeasureView: View {
         context.fill(poly, with: .color(boxColor.opacity(0.10)))
         context.stroke(poly, with: .color(boxColor.opacity(0.92)), lineWidth: 2.2)
 
-        // Vertex dots + exact interior corner angles (V1..V4)
+        // Vertex dots + 360-style curved protractor arcs on interior angles
         for i in 0..<min(4, pts.count) {
             let vp = pts[i]
             let r: CGFloat = 5
@@ -255,21 +280,13 @@ struct LiveBlueprintMeasureView: View {
             context.stroke(Path(ellipseIn: CGRect(x: vp.x - r, y: vp.y - r, width: r * 2, height: r * 2)), with: .color(.white), lineWidth: 1.2)
 
             if i < measurement.cornerAnglesDeg.count {
-                let deg = measurement.cornerAnglesDeg[i]
-                let isRight = abs(deg - 90.0) <= 3.5
-                let xShift: CGFloat = (i == 0 || i == 3) ? 26 : -26
-                let yShift: CGFloat = (i < 2) ? 18 : -18
-                let badgePos = CGPoint(
-                    x: min(size.width - 42, max(42, vp.x + xShift)),
-                    y: min(size.height - 160, max(105, vp.y + yShift))
-                )
-                drawCADPill(
+                drawProtractorAngleArc(
                     in: &context,
-                    text: "V\(i + 1) \(u.formatAngle(deg))\(isRight ? " ✓" : "")",
-                    at: badgePos,
-                    textColor: isRight ? .mint : .white,
-                    borderColor: boxColor.opacity(0.8),
-                    fontSize: 12
+                    vertex: vp,
+                    prev: pts[(i + 3) % pts.count],
+                    next: pts[(i + 1) % pts.count],
+                    angleDegrees: measurement.cornerAnglesDeg[i],
+                    accentColor: boxColor
                 )
             }
         }
@@ -302,18 +319,17 @@ struct LiveBlueprintMeasureView: View {
             fontSize: 15
         )
 
-        // Center architectural readout + 90° Frame Status + Thickness
+        // Center architectural readout + Thickness
         let areaCenter = CGPoint(
             x: max(90, min(size.width - 90, 0.25 * (pts[0].x + pts[1].x + pts[2].x + pts[3].x))),
             y: max(145, min(size.height - 180, 0.25 * (pts[0].y + pts[1].y + pts[2].y + pts[3].y) - 12))
         )
-        let squareTag = measurement.isSquare90 ? " · 90° SQUARE FRAME" : ""
         let thickTag = measurement.thicknessMeters.map { " · THICK \(u.formatLength($0))" } ?? ""
         drawCADPill(
             in: &context,
-            text: "\(badgePrefix)\(measurement.kind.rawValue)\(squareTag)\(thickTag)",
+            text: "\(badgePrefix)\(measurement.kind.rawValue)\(thickTag)",
             at: CGPoint(x: areaCenter.x, y: areaCenter.y - 22),
-            textColor: measurement.isSquare90 ? .mint : .white,
+            textColor: .white,
             borderColor: boxColor,
             fontSize: 13
         )
@@ -325,6 +341,99 @@ struct LiveBlueprintMeasureView: View {
             borderColor: boxColor.opacity(0.85),
             fontSize: 15
         )
+    }
+
+    private func drawProtractorAngleArc(
+        in context: inout GraphicsContext,
+        vertex: CGPoint,
+        prev: CGPoint,
+        next: CGPoint,
+        angleDegrees: Float,
+        accentColor: Color
+    ) {
+        let dx1 = prev.x - vertex.x
+        let dy1 = prev.y - vertex.y
+        let len1 = hypot(dx1, dy1)
+        let dx2 = next.x - vertex.x
+        let dy2 = next.y - vertex.y
+        let len2 = hypot(dx2, dy2)
+        guard len1 > 8, len2 > 8 else { return }
+
+        let a1 = atan2(dy1, dx1)
+        let a2 = atan2(dy2, dx2)
+        var delta = a2 - a1
+        while delta <= -.pi { delta += 2.0 * .pi }
+        while delta > .pi { delta -= 2.0 * .pi }
+        guard abs(delta) > 0.05 else { return }
+
+        let radius = min(30.0, max(16.0, min(len1, len2) * 0.25))
+        let isRightAngle = abs(angleDegrees - 90.0) <= 3.5
+        let curveColor: Color = isRightAngle ? .mint : accentColor
+
+        let steps = 20
+        var wedge = Path()
+        wedge.move(to: vertex)
+        var outerArc = Path()
+        var innerArc = Path()
+
+        for s in 0...steps {
+            let t = CGFloat(s) / CGFloat(steps)
+            let ang = a1 + delta * t
+            let pOuter = CGPoint(x: vertex.x + cos(ang) * radius, y: vertex.y + sin(ang) * radius)
+            let pInner = CGPoint(x: vertex.x + cos(ang) * radius * 0.60, y: vertex.y + sin(ang) * radius * 0.60)
+            wedge.addLine(to: pOuter)
+            if s == 0 {
+                outerArc.move(to: pOuter)
+                innerArc.move(to: pInner)
+            } else {
+                outerArc.addLine(to: pOuter)
+                innerArc.addLine(to: pInner)
+            }
+        }
+        wedge.closeSubpath()
+
+        context.fill(wedge, with: .color(curveColor.opacity(0.16)))
+        context.stroke(innerArc, with: .color(curveColor.opacity(0.45)), lineWidth: 1.0)
+        context.stroke(outerArc, with: .color(curveColor.opacity(0.95)), lineWidth: 2.0)
+
+        let tickCount = max(2, Int((abs(delta) * 180.0 / .pi / 15.0).rounded()))
+        for k in 0...tickCount {
+            let t = CGFloat(k) / CGFloat(tickCount)
+            let ang = a1 + delta * t
+            let rStart = (k == 0 || k == tickCount || k == tickCount / 2) ? radius * 0.50 : radius * 0.72
+            var tick = Path()
+            tick.move(to: CGPoint(x: vertex.x + cos(ang) * rStart, y: vertex.y + sin(ang) * rStart))
+            tick.addLine(to: CGPoint(x: vertex.x + cos(ang) * radius, y: vertex.y + sin(ang) * radius))
+            context.stroke(tick, with: .color(curveColor.opacity(0.85)), lineWidth: 1.1)
+        }
+
+        if isRightAngle {
+            let u1 = CGPoint(x: dx1 / len1, y: dy1 / len1)
+            let u2 = CGPoint(x: dx2 / len2, y: dy2 / len2)
+            let sqR = radius * 0.40
+            let p1 = CGPoint(x: vertex.x + u1.x * sqR, y: vertex.y + u1.y * sqR)
+            let p12 = CGPoint(x: vertex.x + (u1.x + u2.x) * sqR, y: vertex.y + (u1.y + u2.y) * sqR)
+            let p2 = CGPoint(x: vertex.x + u2.x * sqR, y: vertex.y + u2.y * sqR)
+            var sqPath = Path()
+            sqPath.move(to: p1)
+            sqPath.addLine(to: p12)
+            sqPath.addLine(to: p2)
+            context.stroke(sqPath, with: .color(Color.mint.opacity(0.92)), lineWidth: 1.4)
+        }
+
+        let bisector = a1 + delta * 0.5
+        let labelR = radius + 11.0
+        let labelPt = CGPoint(x: vertex.x + cos(bisector) * labelR, y: vertex.y + sin(bisector) * labelR)
+        let isNearWhole = abs(angleDegrees - angleDegrees.rounded()) < 0.25
+        let degText = isNearWhole
+            ? String(format: "%.0f°", angleDegrees.rounded())
+            : String(format: "%.1f°", angleDegrees)
+        let resolved = context.resolve(
+            Text(degText)
+                .font(.system(size: 11, weight: .black, design: .monospaced))
+                .foregroundColor(.white)
+        )
+        context.draw(resolved, at: labelPt)
     }
 
     private func drawCADPill(
@@ -439,16 +548,6 @@ struct LiveBlueprintMeasureView: View {
         .overlay(Capsule().stroke(Color.mint.opacity(0.45), lineWidth: 0.8))
     }
 
-    private func cornerAnglePill(_ c: CornerAngleMeasurement) -> some View {
-        Text("\(c.label.uppercased()): \(manager.unit.formatAngle(c.angleDegrees))")
-            .font(.system(size: 9, weight: .bold, design: .monospaced))
-            .foregroundStyle(.cyan)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Color.black.opacity(0.76))
-            .clipShape(Capsule())
-    }
-
     // MARK: - Bottom Live Measurement & Laser Tape Console
 
     private var bottomMeasurementConsole: some View {
@@ -462,12 +561,10 @@ struct LiveBlueprintMeasureView: View {
                 metricCell(title: t?.kind.rawValue ?? "TARGET", value: t != nil ? u.formatLength(t!.distanceMeters) : "—", accent: .white)
                 metricCell(title: "WIDTH", value: t != nil ? u.formatLength(t!.widthMeters) : "—", accent: .cyan)
                 metricCell(title: "HEIGHT", value: t != nil ? u.formatLength(t!.heightMeters) : "—", accent: .cyan)
+                metricCell(title: "AREA", value: t != nil ? u.formatArea(t!.areaSqMeters) : "—", accent: Color(red: 0.98, green: 0.78, blue: 0.22))
                 if let thick = t?.thicknessMeters {
                     metricCell(title: "THICK", value: u.formatLength(thick), accent: .orange)
-                } else {
-                    metricCell(title: "AREA", value: t != nil ? u.formatArea(t!.areaSqMeters) : "—", accent: Color(red: 0.98, green: 0.78, blue: 0.22))
                 }
-                metricCell(title: (t?.isSquare90 == true) ? "FRAME" : "TILT", value: (t?.isSquare90 == true) ? "90° SQ" : (t != nil ? u.formatAngle(t!.surfaceAngleDeg) : "—"), accent: .mint)
             }
 
             // Pinned tape / polygon area summary when pins exist

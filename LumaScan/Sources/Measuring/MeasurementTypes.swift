@@ -146,6 +146,8 @@ struct PinnedSegment: Equatable, Sendable {
 
 struct PinnedVertexAngle: Equatable, Sendable {
     let vertex: PinnedPoint
+    let prev: PinnedPoint
+    let next: PinnedPoint
     let angleDegrees: Float
 }
 

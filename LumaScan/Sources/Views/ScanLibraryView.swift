@@ -8,6 +8,7 @@ struct ScanLibraryView: View {
     let onStartScan: @MainActor (ScanMode) -> Void
     let onOpenScan: (ScanMetadata) -> Void
     let onOpenLiveMeasure: @MainActor () -> Void
+    let onOpenWallArt: @MainActor () -> Void
 
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
@@ -31,7 +32,7 @@ struct ScanLibraryView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     telemetryHeader
                     scanDashboardCard
-                    liveMeasureBannerCard
+                    specializedToolsMenu
 
                     galleryHeaderRow
 
@@ -356,6 +357,75 @@ struct ScanLibraryView: View {
         )
     }
 
+    private var specializedToolsMenu: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("SPATIAL TOOLS")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .tracking(1.0)
+                .foregroundStyle(.white.opacity(0.65))
+                .padding(.top, 2)
+
+            wallArtStudioBannerCard
+            liveMeasureBannerCard
+        }
+    }
+
+    private var wallArtStudioBannerCard: some View {
+        Button {
+            onOpenWallArt()
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 1.0, green: 0.72, blue: 0.18).opacity(0.32), Color.orange.opacity(0.24)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 46, height: 46)
+                    Image(systemName: "photo.artframe")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.22))
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("WALL ART STUDIO")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                        Text("ART AR")
+                            .font(.system(size: 8, weight: .black, design: .monospaced))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color(red: 1.0, green: 0.78, blue: 0.22))
+                            .clipShape(Capsule())
+                    }
+                    Text("Measure Paintings · Swap Art from Photos · Inches & cm")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.22))
+            }
+            .padding(12)
+            .background(Color(red: 0.09, green: 0.075, blue: 0.045))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(Color(red: 1.0, green: 0.78, blue: 0.22).opacity(0.38), lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
     private var liveMeasureBannerCard: some View {
         Button {
             onOpenLiveMeasure()
@@ -389,7 +459,7 @@ struct ScanLibraryView: View {
                             .background(Color.mint)
                             .clipShape(Capsule())
                     }
-                    Text("Doorways · Stairs · Angles · Area · Night 3D Blueprint")
+                    Text("Doorways · Stairs · Protractor Angles · Night 3D Blueprint")
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.65))
                         .lineLimit(1)

@@ -219,8 +219,7 @@ private final class SynthVoiceDSP {
     @inline(__always)
     private func nextWhiteNoise() -> Float {
         rngState = rngState &* 1664525 &+ 1013904223
-        let bits = Int32(bitPattern: rngState >> 8)
-        return (Float(bits) / Float(1 << 23)) * 2.0 - 1.0
+        return (Float(rngState >> 8) / Float(1 << 24)) * 2.0 - 1.0
     }
 
     @inline(__always)
@@ -264,9 +263,10 @@ private final class SynthVoiceDSP {
         bellStrikeEnv = max(bellStrikeEnv, amp)
 
         // Excite Karplus-Strong delay line with filtered noise burst
+        let mask = stringSize - 1
         let exciteLen = min(220, stringSize)
         for i in 0..<exciteLen {
-            let idx = (stringWriteIdx - i + stringSize) % stringSize
+            let idx = (stringWriteIdx - i + stringSize) & mask
             let env = 1.0 - Float(i) / Float(exciteLen)
             stringBuffer[idx] = max(-1, min(1, stringBuffer[idx] * 0.35 + nextWhiteNoise() * amp * env * 0.7))
         }
@@ -352,19 +352,22 @@ private final class SynthVoiceDSP {
             grainPool[grainPoolWrite] = src
             grainPoolWrite = (grainPoolWrite + 1) % grainPoolSize
 
+            let grainMask = grainPoolSize - 1
             let grainStep: Float = (14.0 + smoothTimbre * 18.0) * invSampleRate
             @inline(__always)
             func advanceGrain(gPhase: inout Float, readPos: inout Float, rate: Float) -> Float {
                 gPhase += grainStep
                 if gPhase >= 1.0 {
                     gPhase -= 1.0
-                    let jitter = (nextWhiteNoise() * 0.5 + 0.5) * Float(grainPoolSize - 256)
-                    readPos = Float((grainPoolWrite + grainPoolSize - Int(jitter)) % grainPoolSize)
+                    let jitter = max(0, min(Float(grainPoolSize - 256), (nextWhiteNoise() * 0.5 + 0.5) * Float(grainPoolSize - 256)))
+                    readPos = Float((grainPoolWrite + grainPoolSize - Int(jitter)) & grainMask)
                 }
                 readPos += rate
-                if readPos >= Float(grainPoolSize) { readPos -= Float(grainPoolSize) }
-                let i0 = Int(readPos) % grainPoolSize
-                let i1 = (i0 + 1) % grainPoolSize
+                if readPos >= Float(grainPoolSize) || readPos < 0 {
+                    readPos = Float(Int(max(0, readPos)) & grainMask)
+                }
+                let i0 = Int(readPos) & grainMask
+                let i1 = (i0 + 1) & grainMask
                 let frac = readPos - floorf(readPos)
                 let sample = grainPool[i0] + (grainPool[i1] - grainPool[i0]) * frac
                 let win = 0.5 - 0.5 * cosf(2.0 * Float.pi * gPhase)
@@ -466,13 +469,14 @@ private final class SynthVoiceDSP {
             raw = svfLowpass(sub * 0.45 + folded * 0.40 + fifth * 0.25, cutoffHz: smoothCutoff * 0.65, resonance: 0.15)
 
         case .physicalModeling:
+            let stringMask = stringSize - 1
             let clampedFreq = max(48.0, min(1800.0, freq))
             let periodFloat = max(4.0, min(Float(stringSize - 4), sampleRate / clampedFreq))
             let delayInt = Int(periodFloat)
             let frac = periodFloat - Float(delayInt)
 
-            let readA = (stringWriteIdx - delayInt + stringSize) % stringSize
-            let readB = (readA - 1 + stringSize) % stringSize
+            let readA = (stringWriteIdx - delayInt + stringSize) & stringMask
+            let readB = (readA - 1 + stringSize) & stringMask
             let delayed = stringBuffer[readA] * (1.0 - frac) + stringBuffer[readB] * frac
 
             // Loop lowpass damping controlled by timbre (higher = brighter nylon/steel string)
@@ -483,7 +487,7 @@ private final class SynthVoiceDSP {
             let nextSample = max(-1.0, min(1.0, stringLPState * 0.994 + bowNoise))
 
             stringBuffer[stringWriteIdx] = nextSample
-            stringWriteIdx = (stringWriteIdx + 1) % stringSize
+            stringWriteIdx = (stringWriteIdx + 1) & stringMask
             raw = svfLowpass(nextSample, cutoffHz: smoothCutoff * 1.4, resonance: 0.15)
 
         case .experimentalNoise:

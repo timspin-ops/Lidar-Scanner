@@ -68,25 +68,21 @@ struct WallArtStudioView: View {
         .onDisappear { manager.stop() }
         .onChange(of: swapPhotoItem) { _, item in
             guard let item, let targetID = manager.selectedArtworkID else { return }
-            Task {
+            Task { @MainActor in
                 if let data = try? await item.loadTransferable(type: Data.self),
                    let img = UIImage(data: data) {
-                    await MainActor.run {
-                        manager.applyReplacementPhoto(img, to: targetID)
-                        swapPhotoItem = nil
-                    }
+                    manager.applyReplacementPhoto(img, to: targetID)
+                    swapPhotoItem = nil
                 }
             }
         }
         .onChange(of: newArtPhotoItem) { _, item in
             guard let item else { return }
-            Task {
+            Task { @MainActor in
                 if let data = try? await item.loadTransferable(type: Data.self),
                    let img = UIImage(data: data) {
-                    await MainActor.run {
-                        manager.placeNewArtOnWall(image: img)
-                        newArtPhotoItem = nil
-                    }
+                    manager.placeNewArtOnWall(image: img)
+                    newArtPhotoItem = nil
                 }
             }
         }

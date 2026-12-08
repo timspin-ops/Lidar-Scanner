@@ -1,6 +1,7 @@
 import ARKit
 import Combine
 import Foundation
+import QuartzCore
 import SceneKit
 import UIKit
 import Vision
@@ -65,8 +66,8 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
     private var artNodes: [UUID: SCNNode] = [:]
     private var replacementImages: [UUID: UIImage] = [:]
 
-    private let gridWidth = 48
-    private let gridHeight = 36
+    nonisolated private let gridWidth = 48
+    nonisolated private let gridHeight = 36
 
     override init() {
         super.init()
@@ -637,7 +638,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
 
         // 1. Re-project currently tracked 3D wall corners every frame for rock-solid overlay tracking
         var reprojected = bridge.trackedArtworks
-        var hasTracked = !reprojected.isEmpty
+        let hasTracked = !reprojected.isEmpty
         if hasTracked {
             for i in 0..<reprojected.count where reprojected[i].worldCorners.count == 4 {
                 reprojected[i].screenCorners = reprojected[i].worldCorners.map { wp in
@@ -647,6 +648,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             }
             bridge.trackedArtworks = reprojected
         }
+        let projectedSnapshot = reprojected
 
         let shouldRunVision = !frozen
             && !bridge.isVisionBusy
@@ -660,7 +662,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
 
         if hasTracked {
             Task { @MainActor [weak self] in
-                self?.applyScreenCornerUpdates(reprojected)
+                self?.applyScreenCornerUpdates(projectedSnapshot)
             }
         }
 
@@ -771,22 +773,23 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             }
         }
         bridge.trackedArtworks = merged
+        let mergedSnapshot = merged
         bridge.lock.unlock()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.artworks = merged
-            if let sel = self.selectedArtworkID, !merged.contains(where: { $0.id == sel }) {
-                self.selectedArtworkID = merged.first?.id
+            self.artworks = mergedSnapshot
+            if let sel = self.selectedArtworkID, !mergedSnapshot.contains(where: { $0.id == sel }) {
+                self.selectedArtworkID = mergedSnapshot.first?.id
             } else if self.selectedArtworkID == nil {
-                self.selectedArtworkID = merged.first?.id
+                self.selectedArtworkID = mergedSnapshot.first?.id
             }
-            if merged.isEmpty {
+            if mergedSnapshot.isEmpty {
                 self.trackingMessage = "Aim at framed paintings or posters on a wall"
-            } else if merged.count == 1 {
+            } else if mergedSnapshot.count == 1 {
                 self.trackingMessage = "1 artwork measured · tap it or pick a photo to swap"
             } else {
-                self.trackingMessage = "\(merged.count) artworks measured simultaneously · tap one to edit"
+                self.trackingMessage = "\(mergedSnapshot.count) artworks measured simultaneously · tap one to edit"
             }
         }
     }

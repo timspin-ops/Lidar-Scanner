@@ -202,7 +202,7 @@ struct LiveBlueprintMeasureView: View {
                     x: CGFloat(corner.screenPoint.x) * size.width,
                     y: CGFloat(corner.screenPoint.y) * size.height
                 )
-                let sweepRad = CGFloat(max(5.0, min(175.0, corner.angleDegrees)) * (.pi / 180.0))
+                let sweepRad = CGFloat(max(5.0, min(175.0, corner.angleDegrees)) * (Float.pi / 180.0))
                 let halfSweep = sweepRad * 0.5
                 let baseDir: CGFloat = -.pi * 0.5
                 let armLen: CGFloat = 54.0

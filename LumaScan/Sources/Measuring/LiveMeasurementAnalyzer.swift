@@ -253,26 +253,38 @@ enum LiveMeasurementAnalyzer {
         // Realistic doorway / portal opening width check: 0.45 m ... 2.40 m
         guard clearWidth >= 0.45 && clearWidth <= 2.40 else { return nil }
 
+        // Average across 3 columns for clean vertical header / floor scan (no vertical boundary smearing)
+        @inline(__always)
+        func colAvgDepth(centerCol: Int, y: Int) -> Float {
+            var sum: Float = 0
+            var c = 0
+            for dx in -1...1 {
+                let x = min(width - 1, max(0, centerCol + dx))
+                let d = depths[y * width + x]
+                if d.isFinite && d > 0.14 && d < 6.0 {
+                    sum += d
+                    c += 1
+                }
+            }
+            return c > 0 ? sum / Float(c) : 0
+        }
+
         // Look vertically for closer top lintel / header above the opening
         var topHeaderY: Int?
-        var topHeaderZ = avgJambDist
         for y in stride(from: midY - 1, through: 0, by: -1) {
-            let d = rowAvgDepth(midX, centerRow: y)
+            let d = colAvgDepth(centerCol: midX, y: y)
             if d > 0 && d < zCenter - 0.25 {
                 topHeaderY = y
-                topHeaderZ = d
                 break
             }
         }
 
         // Look downward for sill / floor discontinuity below
         var floorY: Int?
-        var floorZ = avgJambDist
         for y in (midY + 1)..<height {
-            let d = rowAvgDepth(midX, centerRow: y)
+            let d = colAvgDepth(centerCol: midX, y: y)
             if d > 0 && abs(d - avgJambDist) < 0.35 && y > midY + 4 {
                 floorY = y
-                floorZ = d
                 break
             }
         }
@@ -280,8 +292,9 @@ enum LiveMeasurementAnalyzer {
         let resolvedTopRow = topHeaderY ?? max(0, midY - height / 3)
         let resolvedBotRow = floorY ?? min(height - 1, midY + height / 3)
 
-        let topWorld = unprojectDepthPixel(gx: midX, gy: resolvedTopRow, width: width, height: height, depthMeters: topHeaderZ, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
-        let botWorld = unprojectDepthPixel(gx: midX, gy: resolvedBotRow, width: width, height: height, depthMeters: floorZ, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        // Unproject both top & bottom in the plane of the doorway jambs (avgJambDist) for true vertical height
+        let topWorld = unprojectDepthPixel(gx: midX, gy: resolvedTopRow, width: width, height: height, depthMeters: avgJambDist, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
+        let botWorld = unprojectDepthPixel(gx: midX, gy: resolvedBotRow, width: width, height: height, depthMeters: avgJambDist, fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm, cameraTransform: cameraTransform)
         let measuredHeight = simd_length(topWorld - botWorld)
         let clearHeight = (topHeaderY != nil && floorY != nil)
             ? max(1.4, min(2.8, measuredHeight))

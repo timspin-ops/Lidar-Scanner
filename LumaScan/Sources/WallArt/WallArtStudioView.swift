@@ -442,7 +442,7 @@ struct WallArtStudioView: View {
                     Label(selected == nil ? "Hang New Art from Photos" : "New", systemImage: "plus.rectangle.on.rectangle")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.black)
-                        .frame(maxWidth: selected == nil ? .infinity : nil)
+                        .frame(maxWidth: selected == nil ? CGFloat.infinity : nil)
                         .padding(.horizontal, selected == nil ? 0 : 14)
                         .frame(height: 44)
                         .background(Color.mint)

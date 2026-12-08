@@ -362,8 +362,8 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
     private func rebuildArtNode(for artwork: DetectedArtwork, image: UIImage) {
         artNodes[artwork.id]?.removeFromParentNode()
 
-        let w = CGFloat(max(0.06, artwork.displayWidthMeters))
-        let h = CGFloat(max(0.06, artwork.displayHeightMeters))
+        let w = CGFloat(max(Float(0.06), artwork.displayWidthMeters))
+        let h = CGFloat(max(Float(0.06), artwork.displayHeightMeters))
         let normal = simd_normalize(artwork.worldNormal)
         let worldUp = SIMD3<Float>(0, 1, 0)
         var right = simd_cross(worldUp, normal)
@@ -395,7 +395,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             edgeMat.roughness.contents = 0.85
             box.materials = [frontMat, edgeMat, edgeMat, edgeMat, edgeMat, edgeMat]
             let boxNode = SCNNode(geometry: box)
-            boxNode.position = SCNVector3(0, 0, 0.011)
+            boxNode.simdPosition = SIMD3<Float>(0, 0, 0.011)
             container.addChildNode(boxNode)
 
         case .galleryBlack, .warmOak:
@@ -406,17 +406,18 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             artMat.roughness.contents = 0.65
             plane.materials = [artMat]
             let artNode = SCNNode(geometry: plane)
-            artNode.position = SCNVector3(0, 0, 0.012)
+            artNode.simdPosition = SIMD3<Float>(0, 0, 0.012)
             container.addChildNode(artNode)
 
             let frameColor: UIColor = (artwork.frameStyle == .galleryBlack)
                 ? UIColor(white: 0.08, alpha: 1.0)
                 : UIColor(red: 0.56, green: 0.39, blue: 0.22, alpha: 1.0)
-            addFrameBars(to: container, width: w, height: h, thickness: max(0.018, min(w, h) * 0.048), depth: 0.028, color: frameColor)
+            let frameThickness = max(CGFloat(0.018), min(w, h) * CGFloat(0.048))
+            addFrameBars(to: container, width: w, height: h, thickness: frameThickness, depth: CGFloat(0.028), color: frameColor)
 
         case .museumMat:
-            let innerW = w * 0.74
-            let innerH = h * 0.74
+            let innerW = w * CGFloat(0.74)
+            let innerH = h * CGFloat(0.74)
             let cropped = cropImage(image, toAspectRatio: innerW / innerH)
 
             let matPlane = SCNPlane(width: w, height: h)
@@ -425,7 +426,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             matMat.roughness.contents = 0.85
             matPlane.materials = [matMat]
             let matNode = SCNNode(geometry: matPlane)
-            matNode.position = SCNVector3(0, 0, 0.008)
+            matNode.simdPosition = SIMD3<Float>(0, 0, 0.008)
             container.addChildNode(matNode)
 
             let artPlane = SCNPlane(width: innerW, height: innerH)
@@ -434,10 +435,11 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             artMat.roughness.contents = 0.62
             artPlane.materials = [artMat]
             let artNode = SCNNode(geometry: artPlane)
-            artNode.position = SCNVector3(0, 0, 0.012)
+            artNode.simdPosition = SIMD3<Float>(0, 0, 0.012)
             container.addChildNode(artNode)
 
-            addFrameBars(to: container, width: w, height: h, thickness: max(0.016, min(w, h) * 0.040), depth: 0.028, color: UIColor(white: 0.09, alpha: 1.0))
+            let matFrameThickness = max(CGFloat(0.016), min(w, h) * CGFloat(0.040))
+            addFrameBars(to: container, width: w, height: h, thickness: matFrameThickness, depth: CGFloat(0.028), color: UIColor(white: 0.09, alpha: 1.0))
         }
 
         artNodes[artwork.id] = container
@@ -459,18 +461,18 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         let topBar = SCNBox(width: w + t * 2, height: t, length: d, chamferRadius: 0.001)
         topBar.materials = [mat]
         let topNode = SCNNode(geometry: topBar)
-        topNode.position = SCNVector3(0, Float((h + t) * 0.5), Float(d * 0.5))
+        topNode.simdPosition = SIMD3<Float>(0, Float((h + t) * 0.5), Float(d * 0.5))
 
         let botNode = SCNNode(geometry: topBar)
-        botNode.position = SCNVector3(0, -Float((h + t) * 0.5), Float(d * 0.5))
+        botNode.simdPosition = SIMD3<Float>(0, -Float((h + t) * 0.5), Float(d * 0.5))
 
         let sideBar = SCNBox(width: t, height: h, length: d, chamferRadius: 0.001)
         sideBar.materials = [mat]
         let leftNode = SCNNode(geometry: sideBar)
-        leftNode.position = SCNVector3(-Float((w + t) * 0.5), 0, Float(d * 0.5))
+        leftNode.simdPosition = SIMD3<Float>(-Float((w + t) * 0.5), 0, Float(d * 0.5))
 
         let rightNode = SCNNode(geometry: sideBar)
-        rightNode.position = SCNVector3(Float((w + t) * 0.5), 0, Float(d * 0.5))
+        rightNode.simdPosition = SIMD3<Float>(Float((w + t) * 0.5), 0, Float(d * 0.5))
 
         parent.addChildNode(topNode)
         parent.addChildNode(botNode)
@@ -485,7 +487,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         let srcRatio = srcW / srcH
         if abs(srcRatio - targetRatio) < 0.02 { return image }
 
-        let renderSize = CGSize(width: 1024, height: max(128, (1024 / targetRatio).rounded()))
+        let renderSize = CGSize(width: CGFloat(1024), height: max(CGFloat(128), (CGFloat(1024) / targetRatio).rounded()))
         let scale = max(renderSize.width / srcW, renderSize.height / srcH)
         let drawW = srcW * scale
         let drawH = srcH * scale

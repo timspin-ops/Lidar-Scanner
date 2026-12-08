@@ -1,0 +1,673 @@
+import ARKit
+import Combine
+import Foundation
+import SceneKit
+import UIKit
+import simd
+
+private final class MeasurePipelineBridge: @unchecked Sendable {
+    let lock = NSLock()
+    var isFrozen = false
+    var latestPlanes: [UUID: MeasuredPlaneInput] = [:]
+    var lastAnalyzeTimestamp: TimeInterval = 0
+    var latestCrosshairWorld: SIMD3<Float>?
+    var latestCrosshairDist: Float?
+    var latestCrosshairAngle: Float?
+    var smoothedTarget: LiveTargetMeasurement?
+    var pinnedIDsAndPositions: [(id: UUID, worldPos: SIMD3<Float>)] = []
+}
+
+@MainActor
+final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDelegate {
+    @Published var viewStyle: BlueprintViewStyle = .cameraAR {
+        didSet { applyViewStyle() }
+    }
+    @Published var unit: MeasurementUnit = .metric
+    @Published var isFrozen: Bool = false {
+        didSet {
+            bridge.lock.lock()
+            bridge.isFrozen = isFrozen
+            bridge.lock.unlock()
+        }
+    }
+
+    @Published private(set) var crosshairDistanceMeters: Float?
+    @Published private(set) var crosshairSurfaceAngleDeg: Float?
+    @Published private(set) var targetMeasurement: LiveTargetMeasurement?
+    @Published private(set) var stairMeasurement: StairMeasurement?
+    @Published private(set) var cornerAngle: CornerAngleMeasurement?
+    @Published private(set) var pinnedPoints: [PinnedPoint] = []
+    @Published private(set) var closePolygon: Bool = false
+    @Published private(set) var pinnedSummary = PinnedMeasurementSummary(
+        segments: [],
+        vertexAngles: [],
+        totalLengthMeters: 0,
+        polygonAreaSqMeters: nil,
+        isClosedPolygon: false
+    )
+    @Published private(set) var trackingMessage: String = "Aim at a doorway, wall, stairs, or object"
+
+    let isLiDARSupported: Bool = {
+        #if !targetEnvironment(simulator)
+        return ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+            || ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth)
+        #else
+        return false
+        #endif
+    }()
+
+    let arSession = ARSession()
+    nonisolated private let bridge = MeasurePipelineBridge()
+
+    private weak var scnView: ARSCNView?
+    private var defaultCameraBackground: Any?
+    private var meshNodes: [UUID: SCNNode] = [:]
+    private let blueprintRootNode = SCNNode()
+
+    private let gridWidth = 48
+    private let gridHeight = 36
+
+    override init() {
+        super.init()
+        arSession.delegate = self
+    }
+
+    func attachSceneView(_ view: ARSCNView, initialBackground: Any?) {
+        self.scnView = view
+        if defaultCameraBackground == nil {
+            defaultCameraBackground = initialBackground
+        }
+        if blueprintRootNode.parent == nil {
+            view.scene.rootNode.addChildNode(blueprintRootNode)
+        }
+        applyViewStyle()
+    }
+
+    func start() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        #if !targetEnvironment(simulator)
+        guard ARWorldTrackingConfiguration.isSupported else {
+            trackingMessage = "Live LiDAR measurement requires iPhone Pro / iPad Pro"
+            return
+        }
+        let config = ARWorldTrackingConfiguration()
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            config.frameSemantics.insert(.smoothedSceneDepth)
+        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        }
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        config.planeDetection = [.horizontal, .vertical]
+        config.environmentTexturing = .none
+        arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
+        #else
+        trackingMessage = "Simulator Preview — tap Drop Pin to test 3D tape & area math"
+        seedSimulatorPreview()
+        #endif
+    }
+
+    func stop() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        arSession.pause()
+    }
+
+    private func applyViewStyle() {
+        guard let view = scnView else { return }
+        switch viewStyle {
+        case .cameraAR:
+            view.scene.background.contents = defaultCameraBackground
+            blueprintRootNode.opacity = 0.20
+        case .nightBlueprint:
+            view.scene.background.contents = UIColor(red: 0.015, green: 0.048, blue: 0.125, alpha: 1.0)
+            blueprintRootNode.opacity = 0.96
+        }
+    }
+
+    // MARK: - Interactive Laser Tape Pins
+
+    func dropPinAtCrosshair() {
+        bridge.lock.lock()
+        let worldPt = bridge.latestCrosshairWorld
+        bridge.lock.unlock()
+
+        let chosenWorld: SIMD3<Float>
+        if let worldPt {
+            chosenWorld = worldPt
+        } else {
+            // Simulator or uninitialized fallback: place test vertices cleanly around 1.5m ahead
+            let idx = pinnedPoints.count
+            let offsets: [SIMD3<Float>] = [
+                SIMD3<Float>(-0.45, -0.35, -1.5),
+                SIMD3<Float>(0.45, -0.35, -1.5),
+                SIMD3<Float>(0.45, 0.45, -1.5),
+                SIMD3<Float>(-0.45, 0.45, -1.5)
+            ]
+            chosenWorld = offsets[idx % offsets.count]
+        }
+
+        let normCoords: SIMD2<Float> = {
+            if isLiDARSupported {
+                return SIMD2<Float>(0.5, 0.5)
+            } else {
+                return SIMD2<Float>(
+                    max(0.15, min(0.85, 0.5 + chosenWorld.x * 0.4)),
+                    max(0.20, min(0.75, 0.5 - chosenWorld.y * 0.4))
+                )
+            }
+        }()
+
+        pinnedPoints.append(PinnedPoint(worldPosition: chosenWorld, screenPosition: normCoords))
+        syncPinnedState()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func undoLastPin() {
+        guard !pinnedPoints.isEmpty else { return }
+        pinnedPoints.removeLast()
+        if pinnedPoints.count < 3 {
+            closePolygon = false
+        }
+        syncPinnedState()
+    }
+
+    func clearPins() {
+        pinnedPoints.removeAll()
+        closePolygon = false
+        syncPinnedState()
+    }
+
+    func toggleClosePolygon() {
+        guard pinnedPoints.count >= 3 else { return }
+        closePolygon.toggle()
+        syncPinnedState()
+    }
+
+    private func syncPinnedState() {
+        pinnedSummary = LiveMeasurementAnalyzer.computePinnedSummary(
+            points: pinnedPoints,
+            closePolygon: closePolygon
+        )
+        let bridgeList = pinnedPoints.map { ($0.id, $0.worldPosition) }
+        bridge.lock.lock()
+        bridge.pinnedIDsAndPositions = bridgeList
+        bridge.lock.unlock()
+    }
+
+    private func seedSimulatorPreview() {
+        let simTarget = LiveTargetMeasurement(
+            kind: .doorway,
+            label: "Doorway Opening",
+            widthMeters: 0.84,
+            heightMeters: 2.04,
+            areaSqMeters: 1.71,
+            distanceMeters: 1.65,
+            surfaceAngleDeg: 90.0,
+            confidence: 0.92,
+            cornerScreenPoints: [
+                SIMD2<Float>(0.30, 0.18),
+                SIMD2<Float>(0.70, 0.18),
+                SIMD2<Float>(0.70, 0.72),
+                SIMD2<Float>(0.30, 0.72)
+            ],
+            worldCenter: SIMD3<Float>(0, 0, -1.65)
+        )
+        targetMeasurement = simTarget
+        crosshairDistanceMeters = 1.65
+        crosshairSurfaceAngleDeg = 90.0
+    }
+
+    // MARK: - 3D Blueprint Wireframe Mesh Nodes
+
+    private func updateBlueprintMeshNodes(for anchors: [ARMeshAnchor]) {
+        for anchor in anchors {
+            let geom = anchor.geometry
+            let vSrc = geom.vertices
+            let fElem = geom.faces
+            guard vSrc.count > 0, fElem.count > 0 else { continue }
+
+            let vData = Data(
+                bytes: vSrc.buffer.contents().advanced(by: vSrc.offset),
+                count: vSrc.count * vSrc.stride
+            )
+            let vSource = SCNGeometrySource(
+                data: vData,
+                semantic: .vertex,
+                vectorCount: vSrc.count,
+                usesFloatComponents: true,
+                componentsPerVector: 3,
+                bytesPerComponent: 4,
+                dataOffset: 0,
+                dataStride: vSrc.stride
+            )
+
+            let fData = Data(
+                bytes: fElem.buffer.contents(),
+                count: fElem.count * fElem.indexCountPerPrimitive * fElem.bytesPerIndex
+            )
+            let element = SCNGeometryElement(
+                data: fData,
+                primitiveType: .triangles,
+                primitiveCount: fElem.count,
+                bytesPerIndex: fElem.bytesPerIndex
+            )
+
+            let lineColor = dominantBlueprintColor(for: geom)
+            let material = SCNMaterial()
+            material.diffuse.contents = lineColor
+            material.emission.contents = lineColor
+            material.fillMode = .lines
+            material.lightingModel = .constant
+            material.isDoubleSided = true
+
+            let scnGeom = SCNGeometry(sources: [vSource], elements: [element])
+            scnGeom.materials = [material]
+
+            let node: SCNNode
+            if let existing = meshNodes[anchor.identifier] {
+                node = existing
+            } else {
+                node = SCNNode()
+                meshNodes[anchor.identifier] = node
+                blueprintRootNode.addChildNode(node)
+            }
+            node.geometry = scnGeom
+            node.simdTransform = anchor.transform
+        }
+    }
+
+    private func dominantBlueprintColor(for geom: ARMeshGeometry) -> UIColor {
+        guard let cSrc = geom.classification, geom.faces.count > 0 else {
+            return UIColor(red: 0.16, green: 0.85, blue: 1.0, alpha: 1.0)
+        }
+        let ptr = cSrc.buffer.contents().advanced(by: cSrc.offset)
+        var counts = [UInt8: Int]()
+        let step = max(1, geom.faces.count / 24)
+        for i in stride(from: 0, to: geom.faces.count, by: step) {
+            let cls = ptr.advanced(by: i * cSrc.stride).assumingMemoryBound(to: UInt8.self).pointee
+            if cls != 0 {
+                counts[cls, default: 0] += 1
+            }
+        }
+        let topCls = counts.max(by: { $0.value < $1.value })?.key ?? 0
+        switch topCls {
+        case MeshSemanticClass.door.rawValue, MeshSemanticClass.window.rawValue:
+            return UIColor(red: 1.0, green: 0.76, blue: 0.18, alpha: 1.0) // Amber openings
+        case MeshSemanticClass.table.rawValue, MeshSemanticClass.seat.rawValue:
+            return UIColor(red: 0.25, green: 0.96, blue: 0.74, alpha: 1.0) // Mint horizontal/stairs
+        case MeshSemanticClass.floor.rawValue, MeshSemanticClass.ceiling.rawValue:
+            return UIColor(red: 0.18, green: 0.45, blue: 0.95, alpha: 1.0) // Blueprint cobalt floor
+        default:
+            return UIColor(red: 0.16, green: 0.85, blue: 1.0, alpha: 1.0) // Bright CAD cyan walls
+        }
+    }
+
+    // MARK: - ARSessionDelegate (Real-Time Depth + Plane Measurement)
+
+    nonisolated func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        handleAnchorsChanged(anchors)
+    }
+
+    nonisolated func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        handleAnchorsChanged(anchors)
+    }
+
+    nonisolated func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        let ids = anchors.map(\.identifier)
+        bridge.lock.lock()
+        for id in ids { bridge.latestPlanes.removeValue(forKey: id) }
+        bridge.lock.unlock()
+
+        let meshIDs = anchors.compactMap { ($0 as? ARMeshAnchor)?.identifier }
+        if !meshIDs.isEmpty {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for id in meshIDs {
+                    self.meshNodes[id]?.removeFromParentNode()
+                    self.meshNodes.removeValue(forKey: id)
+                }
+            }
+        }
+    }
+
+    nonisolated private func handleAnchorsChanged(_ anchors: [ARAnchor]) {
+        var newPlanes: [MeasuredPlaneInput] = []
+        for a in anchors {
+            if let plane = a as? ARPlaneAnchor {
+                let c4 = plane.transform * SIMD4<Float>(plane.center.x, plane.center.y, plane.center.z, 1.0)
+                let norm = simd_normalize(SIMD3<Float>(plane.transform.columns.1.x, plane.transform.columns.1.y, plane.transform.columns.1.z))
+                let clsRaw: UInt8
+                switch plane.classification {
+                case .wall: clsRaw = MeshSemanticClass.wall.rawValue
+                case .floor: clsRaw = MeshSemanticClass.floor.rawValue
+                case .ceiling: clsRaw = MeshSemanticClass.ceiling.rawValue
+                case .table: clsRaw = MeshSemanticClass.table.rawValue
+                case .seat: clsRaw = MeshSemanticClass.seat.rawValue
+                case .window: clsRaw = MeshSemanticClass.window.rawValue
+                case .door: clsRaw = MeshSemanticClass.door.rawValue
+                default: clsRaw = MeshSemanticClass.none.rawValue
+                }
+                newPlanes.append(
+                    MeasuredPlaneInput(
+                        id: plane.identifier,
+                        center: SIMD3<Float>(c4.x, c4.y, c4.z),
+                        normal: norm,
+                        extent: SIMD2<Float>(plane.planeExtent.width, plane.planeExtent.height),
+                        classification: clsRaw,
+                        transform: plane.transform
+                    )
+                )
+            }
+        }
+
+        if !newPlanes.isEmpty {
+            bridge.lock.lock()
+            for p in newPlanes { bridge.latestPlanes[p.id] = p }
+            bridge.lock.unlock()
+        }
+
+        let meshAnchors = anchors.compactMap { $0 as? ARMeshAnchor }
+        if !meshAnchors.isEmpty {
+            Task { @MainActor [weak self] in
+                self?.updateBlueprintMeshNodes(for: meshAnchors)
+            }
+        }
+    }
+
+    nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let cam = frame.camera
+        let camT = cam.transform
+
+        // 1. Always keep pinned laser points projected smoothly to current 2D portrait viewport (30+ fps)
+        bridge.lock.lock()
+        let pinsToProject = bridge.pinnedIDsAndPositions
+        let frozen = bridge.isFrozen
+        let shouldAnalyze = !frozen && (frame.timestamp - bridge.lastAnalyzeTimestamp) >= 0.065
+        if shouldAnalyze {
+            bridge.lastAnalyzeTimestamp = frame.timestamp
+        }
+        let planes = Array(bridge.latestPlanes.values)
+        bridge.lock.unlock()
+
+        let projSize = CGSize(width: 1000, height: 1000)
+        var projectedPins: [UUID: SIMD2<Float>] = [:]
+        for item in pinsToProject {
+            let p = cam.projectPoint(item.worldPos, orientation: .portrait, viewportSize: projSize)
+            if p.x.isFinite && p.y.isFinite {
+                projectedPins[item.id] = SIMD2<Float>(Float(p.x / 1000.0), Float(p.y / 1000.0))
+            }
+        }
+
+        guard shouldAnalyze else {
+            if !projectedPins.isEmpty {
+                Task { @MainActor [weak self] in
+                    self?.applyProjectedPins(projectedPins)
+                }
+            }
+            return
+        }
+
+        let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth
+        guard let depthData else { return }
+
+        let grid = extractPortraitDepthGrid(
+            from: depthData.depthMap,
+            confidenceBuffer: depthData.confidenceMap
+        )
+
+        let res = cam.imageResolution
+        let intr = cam.intrinsics
+        let fxNorm = res.width > 0 ? Float(intr.columns.0.x) / Float(res.width) : 0.78
+        let fyNorm = res.height > 0 ? Float(intr.columns.1.y) / Float(res.height) : 1.04
+        let cxNorm = res.width > 0 ? Float(intr.columns.2.x) / Float(res.width) : 0.5
+        let cyNorm = res.height > 0 ? Float(intr.columns.2.y) / Float(res.height) : 0.5
+
+        // Center distance & world position under laser reticle
+        let midIdx = (gridHeight / 2) * gridWidth + (gridWidth / 2)
+        let centerDist = (midIdx < grid.count && grid[midIdx] > 0.14) ? grid[midIdx] : nil
+        let centerWorld = centerDist.map {
+            LiveMeasurementAnalyzer.unprojectDepthPixel(
+                gx: gridWidth / 2,
+                gy: gridHeight / 2,
+                width: gridWidth,
+                height: gridHeight,
+                depthMeters: $0,
+                fxNorm: fxNorm,
+                fyNorm: fyNorm,
+                cxNorm: cxNorm,
+                cyNorm: cyNorm,
+                cameraTransform: camT
+            )
+        }
+
+        // Depth-edge target (doorways, walls, surfaces, objects)
+        var target = LiveMeasurementAnalyzer.analyzeCrosshairDepth(
+            depths: grid,
+            width: gridWidth,
+            height: gridHeight,
+            fxNorm: fxNorm,
+            fyNorm: fyNorm,
+            cxNorm: cxNorm,
+            cyNorm: cyNorm,
+            cameraTransform: camT
+        )
+
+        // Fuse with ARKit classified plane hit when NOT looking through a doorway portal
+        if target?.kind != .doorway,
+           let planeHit = raycastPlaneHit(planes: planes, cameraTransform: camT, cam: cam, projSize: projSize) {
+            target = planeHit
+        }
+
+        // Stairs (planes first, then vertical depth column)
+        let stairs = LiveMeasurementAnalyzer.detectStairsFromPlanes(planes, cameraTransform: camT)
+            ?? LiveMeasurementAnalyzer.detectStairsFromDepthColumn(
+                depths: grid,
+                width: gridWidth,
+                height: gridHeight,
+                fxNorm: fxNorm,
+                fyNorm: fyNorm,
+                cxNorm: cxNorm,
+                cyNorm: cyNorm,
+                cameraTransform: camT
+            )
+
+        // Wall corner / slope angle
+        let corner = LiveMeasurementAnalyzer.detectCornerAngle(planes: planes, cameraTransform: camT)
+
+        bridge.lock.lock()
+        bridge.latestCrosshairWorld = centerWorld ?? target?.worldCenter
+        bridge.latestCrosshairDist = centerDist ?? target?.distanceMeters
+        bridge.latestCrosshairAngle = target?.surfaceAngleDeg
+
+        if var newTarget = target, let prev = bridge.smoothedTarget, prev.kind == newTarget.kind {
+            let a: Float = 0.35
+            newTarget.widthMeters = prev.widthMeters * (1 - a) + newTarget.widthMeters * a
+            newTarget.heightMeters = prev.heightMeters * (1 - a) + newTarget.heightMeters * a
+            newTarget.areaSqMeters = newTarget.widthMeters * newTarget.heightMeters
+            newTarget.distanceMeters = prev.distanceMeters * (1 - a) + newTarget.distanceMeters * a
+            newTarget.surfaceAngleDeg = prev.surfaceAngleDeg * (1 - a) + newTarget.surfaceAngleDeg * a
+            bridge.smoothedTarget = newTarget
+            target = newTarget
+        } else {
+            bridge.smoothedTarget = target
+        }
+        bridge.lock.unlock()
+
+        let finalDist = centerDist ?? target?.distanceMeters
+        let finalAngle = target?.surfaceAngleDeg
+        let finalTarget = target
+        let statusText: String = {
+            if let stairs {
+                return "Staircase detected · \(stairs.stepCount) steps"
+            }
+            if let t = finalTarget {
+                return "\(t.label) locked"
+            }
+            return "Aim at a doorway, wall, stairs, or surface"
+        }()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.crosshairDistanceMeters = finalDist
+            self.crosshairSurfaceAngleDeg = finalAngle
+            self.targetMeasurement = finalTarget
+            self.stairMeasurement = stairs
+            self.cornerAngle = corner
+            self.trackingMessage = statusText
+            self.applyProjectedPins(projectedPins)
+        }
+    }
+
+    private func applyProjectedPins(_ projectedPins: [UUID: SIMD2<Float>]) {
+        guard !projectedPins.isEmpty, !pinnedPoints.isEmpty else { return }
+        for idx in 0..<pinnedPoints.count {
+            if let pt = projectedPins[pinnedPoints[idx].id] {
+                pinnedPoints[idx].screenPosition = pt
+            }
+        }
+        pinnedSummary = LiveMeasurementAnalyzer.computePinnedSummary(
+            points: pinnedPoints,
+            closePolygon: closePolygon
+        )
+    }
+
+    nonisolated private func raycastPlaneHit(
+        planes: [MeasuredPlaneInput],
+        cameraTransform: simd_float4x4,
+        cam: ARCamera,
+        projSize: CGSize
+    ) -> LiveTargetMeasurement? {
+        let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
+        let camForward = -SIMD3<Float>(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
+
+        var bestT: Float = 6.0
+        var bestPlane: MeasuredPlaneInput?
+
+        for p in planes {
+            let denom = simd_dot(camForward, p.normal)
+            guard abs(denom) > 0.12 else { continue }
+            let t = simd_dot(p.center - camPos, p.normal) / denom
+            guard t > 0.25 && t < bestT else { continue }
+
+            let hitWorld = camPos + camForward * t
+            let localHit = p.transform.inverse * SIMD4<Float>(hitWorld.x, hitWorld.y, hitWorld.z, 1.0)
+            let halfW = max(0.12, p.extent.x * 0.55)
+            let halfH = max(0.12, p.extent.y * 0.55)
+            guard abs(localHit.x) <= halfW && abs(localHit.z) <= halfH else { continue }
+
+            bestT = t
+            bestPlane = p
+        }
+
+        guard let plane = bestPlane else { return nil }
+        let kind: LiveTargetKind
+        let label: String
+        switch plane.classification {
+        case MeshSemanticClass.door.rawValue:
+            kind = .door; label = "Door Panel"
+        case MeshSemanticClass.window.rawValue:
+            kind = .window; label = "Window Frame"
+        case MeshSemanticClass.wall.rawValue:
+            kind = .wall; label = "Wall Surface"
+        case MeshSemanticClass.table.rawValue, MeshSemanticClass.seat.rawValue:
+            kind = .table; label = "Flat Surface"
+        default:
+            kind = .surface; label = "Architectural Plane"
+        }
+
+        // Compute world width (horizontal) & height cleanly from plane local X & Z axes
+        let axisX = SIMD3<Float>(plane.transform.columns.0.x, plane.transform.columns.0.y, plane.transform.columns.0.z)
+        let axisZ = SIMD3<Float>(plane.transform.columns.2.x, plane.transform.columns.2.y, plane.transform.columns.2.z)
+        let w = plane.extent.x
+        let h = plane.extent.y
+
+        // Orient width horizontally and height vertically when vertical surface
+        let widthM: Float
+        let heightM: Float
+        if abs(axisZ.y) > abs(axisX.y) {
+            widthM = w; heightM = h
+        } else {
+            widthM = h; heightM = w
+        }
+
+        let hw = plane.extent.x * 0.5
+        let hh = plane.extent.y * 0.5
+        let cWorlds = [
+            plane.center - axisX * hw - axisZ * hh,
+            plane.center + axisX * hw - axisZ * hh,
+            plane.center + axisX * hw + axisZ * hh,
+            plane.center - axisX * hw + axisZ * hh
+        ]
+        let corners2D: [SIMD2<Float>] = cWorlds.map { wp in
+            let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: projSize)
+            return SIMD2<Float>(Float(sp.x / 1000.0), Float(sp.y / 1000.0))
+        }
+        let tiltDeg = acosf(min(1.0, abs(plane.normal.y))) * (180.0 / Float.pi)
+
+        return LiveTargetMeasurement(
+            kind: kind,
+            label: label,
+            widthMeters: widthM,
+            heightMeters: heightM,
+            areaSqMeters: widthM * heightM,
+            distanceMeters: bestT,
+            surfaceAngleDeg: tiltDeg,
+            confidence: 0.90,
+            cornerScreenPoints: corners2D,
+            worldCenter: plane.center
+        )
+    }
+
+    nonisolated private func extractPortraitDepthGrid(
+        from depthBuffer: CVPixelBuffer,
+        confidenceBuffer: CVPixelBuffer?
+    ) -> [Float] {
+        CVPixelBufferLockBaseAddress(depthBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthBuffer, .readOnly) }
+
+        guard let depthBase = CVPixelBufferGetBaseAddress(depthBuffer) else {
+            return [Float](repeating: 0, count: gridWidth * gridHeight)
+        }
+
+        let srcW = CVPixelBufferGetWidth(depthBuffer)
+        let srcH = CVPixelBufferGetHeight(depthBuffer)
+        let rowFloats = CVPixelBufferGetBytesPerRow(depthBuffer) / MemoryLayout<Float>.stride
+        let ptr = depthBase.assumingMemoryBound(to: Float.self)
+
+        var confPtr: UnsafePointer<UInt8>?
+        var confRowBytes = 0
+        if let confidenceBuffer {
+            CVPixelBufferLockBaseAddress(confidenceBuffer, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(confidenceBuffer) {
+                confPtr = UnsafePointer(base.assumingMemoryBound(to: UInt8.self))
+                confRowBytes = CVPixelBufferGetBytesPerRow(confidenceBuffer)
+            }
+        }
+        defer {
+            if let confidenceBuffer {
+                CVPixelBufferUnlockBaseAddress(confidenceBuffer, .readOnly)
+            }
+        }
+
+        var grid = [Float](repeating: 0, count: gridWidth * gridHeight)
+        for gy in 0..<gridHeight {
+            let sy = (Float(gy) + 0.5) / Float(gridHeight)
+            let sxCol = min(srcW - 1, max(0, Int(sy * Float(srcW))))
+            for gx in 0..<gridWidth {
+                let sx = (Float(gx) + 0.5) / Float(gridWidth)
+                let syRow = min(srcH - 1, max(0, Int((1.0 - sx) * Float(srcH))))
+
+                if let confPtr, confPtr[syRow * confRowBytes + sxCol] == 0 {
+                    grid[gy * gridWidth + gx] = 0
+                    continue
+                }
+                let d = ptr[syRow * rowFloats + sxCol]
+                grid[gy * gridWidth + gx] = (d.isFinite && d > 0.12 && d < 6.0) ? d : 0
+            }
+        }
+        return grid
+    }
+}

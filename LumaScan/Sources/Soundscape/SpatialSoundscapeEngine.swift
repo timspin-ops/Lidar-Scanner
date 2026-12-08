@@ -394,9 +394,11 @@ enum SoundscapeMappingBuilder {
                 packet[4] = v4
 
                 packet.motionIntensity = max(packet.motionIntensity, min(1.0, maxAccel * 0.09))
-            } else if let handA = resolvedHands.last {
-                // 1 or 2 hands: Expressive Pitch + Volume/Timbre Theremin
-                let handB = resolvedHands.count > 1 ? resolvedHands.first : nil
+            } else if !resolvedHands.isEmpty {
+                // 1 or 2 hands: Sort left->right so right-most hand is always Pitch (Hand A) and left-most is Volume/Timbre (Hand B)
+                let xSorted = resolvedHands.sorted { $0.screenPosition.x < $1.screenPosition.x }
+                let handA = xSorted[xSorted.count - 1]
+                let handB = xSorted.count > 1 ? xSorted[0] : nil
                 let distNorm = max(0, min(1, (maxD - max(minD, handA.distanceMeters)) / (maxD - minD)))
                 let rawHz = MusicalPitchMapper.exponentialFrequency(normalized: distNorm, minHz: 130.81, octaves: 3.1)
                 let tunedHz = MusicalPitchMapper.mapFrequency(

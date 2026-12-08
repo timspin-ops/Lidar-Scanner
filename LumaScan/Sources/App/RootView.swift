@@ -13,6 +13,7 @@ struct RootView: View {
     @State private var selectedScan: ScanMetadata?
     @State private var activeSession: ActiveCaptureSession?
     @State private var showSoundscape = false
+    @State private var showLiveMeasure = false
     @State private var showSplash = true
 
     var body: some View {
@@ -30,6 +31,9 @@ struct RootView: View {
                     },
                     onOpenSoundscape: {
                         showSoundscape = true
+                    },
+                    onOpenLiveMeasure: {
+                        showLiveMeasure = true
                     }
                 )
                 .navigationDestination(item: $selectedScan) { meta in
@@ -54,6 +58,11 @@ struct RootView: View {
             .fullScreenCover(isPresented: $showSoundscape) {
                 SpatialSoundscapeView {
                     showSoundscape = false
+                }
+            }
+            .fullScreenCover(isPresented: $showLiveMeasure) {
+                LiveBlueprintMeasureView {
+                    showLiveMeasure = false
                 }
             }
 

@@ -8,6 +8,7 @@ struct ScanLibraryView: View {
     let onStartScan: @MainActor (ScanMode) -> Void
     let onOpenScan: (ScanMetadata) -> Void
     let onOpenSoundscape: @MainActor () -> Void
+    let onOpenLiveMeasure: @MainActor () -> Void
 
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
@@ -31,6 +32,7 @@ struct ScanLibraryView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     telemetryHeader
                     scanDashboardCard
+                    liveMeasureBannerCard
                     soundscapeBannerCard
 
                     galleryHeaderRow
@@ -354,6 +356,62 @@ struct ScanLibraryView: View {
             RoundedRectangle(cornerRadius: 14)
                 .stroke(Color.white.opacity(0.11), lineWidth: 0.5)
         )
+    }
+
+    private var liveMeasureBannerCard: some View {
+        Button {
+            onOpenLiveMeasure()
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.mint.opacity(0.28), Color.cyan.opacity(0.26)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 46, height: 46)
+                    Image(systemName: "ruler.fill")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.mint)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("LIVE BLUEPRINT MEASURE")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                        Text("CAD")
+                            .font(.system(size: 8, weight: .black, design: .monospaced))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.mint)
+                            .clipShape(Capsule())
+                    }
+                    Text("Doorways · Stairs · Angles · Area · Night 3D Blueprint")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.mint)
+            }
+            .padding(12)
+            .background(Color(red: 0.045, green: 0.08, blue: 0.095))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(Color.mint.opacity(0.35), lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private var soundscapeBannerCard: some View {

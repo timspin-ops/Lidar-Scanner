@@ -18,8 +18,8 @@ struct SpatialSoundscapeView: View {
 
     var body: some View {
         ZStack {
-            // Optional live ARKit camera background or pure neon spatial canvas
-            if engine.showCameraFeed && engine.isLiDARSupported {
+            // Live camera feed background (world LiDAR or front TrueDepth) when toggled on
+            if engine.showCameraFeed && (engine.isLiDARSupported || (engine.mode == .expression && engine.isTrueDepthSupported)) {
                 SoundscapeARBackground(session: engine.arSession)
                     .ignoresSafeArea()
                     .opacity(0.45)
@@ -27,8 +27,8 @@ struct SpatialSoundscapeView: View {
 
             LinearGradient(
                 colors: [
-                    Color(red: 0.02, green: 0.03, blue: 0.07).opacity(engine.showCameraFeed && engine.isLiDARSupported ? 0.55 : 1.0),
-                    Color(red: 0.03, green: 0.01, blue: 0.09).opacity(engine.showCameraFeed && engine.isLiDARSupported ? 0.72 : 1.0)
+                    Color(red: 0.02, green: 0.03, blue: 0.07).opacity(engine.showCameraFeed ? 0.55 : 1.0),
+                    Color(red: 0.03, green: 0.01, blue: 0.09).opacity(engine.showCameraFeed ? 0.72 : 1.0)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -50,6 +50,9 @@ struct SpatialSoundscapeView: View {
                 topBar
                 modeSelectorBar
                 liveTelemetryStrip
+                if engine.mode == .expression {
+                    expressionStatusStrip
+                }
                 Spacer()
                 if consoleExpanded {
                     instrumentConsole
@@ -106,6 +109,8 @@ struct SpatialSoundscapeView: View {
                 drawThereminReticles(context: &context, size: size, hands: engine.handSnapshot)
             case .environmentalOrchestra:
                 drawOrchestraOrbs(context: &context, size: size, voices: engine.orchestraVoices)
+            case .expression:
+                drawExpressionAura(context: &context, size: size, expr: engine.expressionState)
             }
 
             // 3. Real-time stereo oscilloscope ribbon
@@ -156,18 +161,17 @@ struct SpatialSoundscapeView: View {
             let r = CGFloat(24 + m.energy * 58)
             let color = zoneColors[i % zoneColors.count]
             let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
-            context.fill(Path(ellipseIn: rect), with: .color(color.opacity(layer.enabled ? (0.14 + Double(m.energy) * 0.45) : 0.04)))
-            context.stroke(Path(ellipseIn: rect), with: .color(color.opacity(layer.enabled ? 0.8 : 0.25)), lineWidth: 1.4)
+            context.fill(Path(ellipseIn: rect), with: .color(color.opacity(layer.enabled ? (0.14 + Double(m.energy) * 0.48) : 0.04)))
+            context.stroke(Path(ellipseIn: rect), with: .color(color.opacity(layer.enabled ? 0.85 : 0.25)), lineWidth: 1.5)
 
             let tag = Text("\(layer.engine.shortName) · \(layer.zone.rawValue)")
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundColor(.white.opacity(layer.enabled ? 0.9 : 0.35))
+                .foregroundColor(.white.opacity(layer.enabled ? 0.92 : 0.35))
             context.draw(tag, at: CGPoint(x: pt.x, y: pt.y))
         }
     }
 
     private func drawThereminReticles(context: inout GraphicsContext, size: CGSize, hands: HandTrackingSnapshot) {
-        // Horizontal pitch grid guide lines
         for step in 1...5 {
             let x = size.width * CGFloat(step) / 6.0
             var line = Path()
@@ -185,33 +189,58 @@ struct SpatialSoundscapeView: View {
             let innerRect = CGRect(x: pt.x - 10, y: pt.y - 10, width: 20, height: 20)
             context.fill(Path(ellipseIn: innerRect), with: .color(color))
 
-            let readout = Text(String(format: "%@ · %.2fm", label, hand.distanceMeters))
+            let readout = Text(String(format: "%@ · %.0fcm", label, hand.distanceMeters * 100))
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundColor(.white)
             context.draw(readout, at: CGPoint(x: pt.x, y: pt.y - outerR - 12))
         }
 
-        drawHand(hands.primaryHand, label: "HAND A (PITCH)", color: .cyan)
+        drawHand(hands.primaryHand, label: "HAND A · PITCH", color: .cyan)
         if engine.mode == .dualHandTheremin {
-            drawHand(hands.secondaryHand, label: "HAND B (TIMBRE)", color: .orange)
+            drawHand(hands.secondaryHand, label: "HAND B · TIMBRE", color: .orange)
         }
     }
 
     private func drawOrchestraOrbs(context: inout GraphicsContext, size: CGSize, voices: [OrchestraVoiceTelemetry]) {
-        for v in voices {
+        for (idx, v) in voices.enumerated() {
             let pt = CGPoint(
                 x: CGFloat(v.screenPosition.x) * size.width,
                 y: CGFloat(v.screenPosition.y) * size.height * 0.72
             )
-            let r = CGFloat(22 + v.energy * 38)
+            let isSpot = idx == 0
+            let r = CGFloat(22 + v.energy * 42)
             let rect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
-            context.fill(Path(ellipseIn: rect), with: .color(Color.purple.opacity(0.18 + Double(v.energy) * 0.45)))
-            context.stroke(Path(ellipseIn: rect), with: .color(Color.cyan.opacity(0.85)), lineWidth: 1.5)
+            let fillCol: Color = isSpot ? .cyan : .purple
+            context.fill(Path(ellipseIn: rect), with: .color(fillCol.opacity(0.16 + Double(v.energy) * 0.45)))
+            context.stroke(Path(ellipseIn: rect), with: .color((isSpot ? Color.white : Color.cyan).opacity(0.85)), lineWidth: isSpot ? 2.2 : 1.2)
             let txt = Text(v.label)
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .font(.system(size: isSpot ? 10 : 8, weight: .bold, design: .monospaced))
                 .foregroundColor(.white)
             context.draw(txt, at: CGPoint(x: pt.x, y: pt.y))
         }
+    }
+
+    private func drawExpressionAura(context: inout GraphicsContext, size: CGSize, expr: ExpressionState) {
+        let center = CGPoint(x: size.width * 0.5 + CGFloat(expr.headTilt) * 65, y: size.height * 0.36)
+        let r = CGFloat(55 + expr.mouthOpenAmount * 65 + expr.armSpread * 40)
+        let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+
+        let auraColor: Color
+        if expr.smileAmount > expr.frownAmount + 0.10 {
+            auraColor = Color(red: 0.98, green: 0.78, blue: 0.22)
+        } else if expr.frownAmount > expr.smileAmount + 0.10 {
+            auraColor = Color(red: 0.45, green: 0.38, blue: 0.98)
+        } else {
+            auraColor = .cyan
+        }
+
+        context.fill(Path(ellipseIn: rect), with: .color(auraColor.opacity(0.18 + Double(expr.mouthOpenAmount) * 0.25)))
+        context.stroke(Path(ellipseIn: rect), with: .color(auraColor.opacity(0.85)), lineWidth: 2.0)
+
+        let moodText = Text(expr.moodLabel.uppercased())
+            .font(.system(size: 11, weight: .bold, design: .monospaced))
+            .foregroundColor(.white)
+        context.draw(moodText, at: CGPoint(x: center.x, y: center.y + r + 16))
     }
 
     private func drawOscilloscope(context: inout GraphicsContext, size: CGSize, samples: [Float]) {
@@ -339,8 +368,16 @@ struct SpatialSoundscapeView: View {
     private var liveTelemetryStrip: some View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
+                Text(engine.currentChordLabel)
+                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(red: 0.98, green: 0.74, blue: 0.20))
+                    .clipShape(Capsule())
+
                 Text(engine.activeNoteLabel)
-                    .font(.system(size: 14, weight: .black, design: .monospaced))
+                    .font(.system(size: 13, weight: .black, design: .monospaced))
                     .foregroundStyle(.cyan)
                 if engine.activeFrequencyHz > 16 {
                     Text(String(format: "%.0f Hz", engine.activeFrequencyHz))
@@ -348,12 +385,21 @@ struct SpatialSoundscapeView: View {
                         .foregroundStyle(.white.opacity(0.75))
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 9)
             .padding(.vertical, 5)
-            .background(Color.black.opacity(0.72))
+            .background(Color.black.opacity(0.74))
             .clipShape(Capsule())
 
-            if engine.motionSnapshot.periodicityConfidence > 0.35 && engine.motionSnapshot.dominantMotionHz > 0.2 {
+            if engine.mode == .environmentalOrchestra && !engine.conductingLabel.isEmpty {
+                Text("SPOT: \(engine.conductingLabel)")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.cyan)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.74))
+                    .clipShape(Capsule())
+            } else if engine.motionSnapshot.periodicityConfidence > 0.35 && engine.motionSnapshot.dominantMotionHz > 0.2 {
                 Text(String(format: "OSC %.1fHz", engine.motionSnapshot.dominantMotionHz))
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(Color(red: 0.98, green: 0.74, blue: 0.20))
@@ -372,9 +418,16 @@ struct SpatialSoundscapeView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 175)
+                .frame(width: 170)
+            } else if engine.mode == .expression {
+                Picker("Camera", selection: $engine.expressionCameraSource) {
+                    ForEach(ExpressionCameraSource.allCases) { src in
+                        Text(src == .frontTrueDepth ? "TrueDepth" : "Person").tag(src)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 160)
             } else {
-                // Stereo L/R RMS meter bars
                 HStack(spacing: 3) {
                     meterBar(value: engine.meterLeft)
                     meterBar(value: engine.meterRight)
@@ -385,6 +438,41 @@ struct SpatialSoundscapeView: View {
                 .clipShape(Capsule())
             }
         }
+    }
+
+    private var expressionStatusStrip: some View {
+        let e = engine.expressionState
+        return HStack(spacing: 6) {
+            expressionBadge(title: "SMILE", value: e.smileAmount, color: Color(red: 0.98, green: 0.78, blue: 0.22))
+            expressionBadge(title: "FROWN", value: e.frownAmount, color: .purple)
+            expressionBadge(title: "MOUTH", value: e.mouthOpenAmount, color: .cyan)
+            expressionBadge(title: e.source == .frontTrueDepth ? "BROW" : "ARMS", value: e.source == .frontTrueDepth ? e.browRaiseAmount : e.armHeight, color: .mint)
+        }
+    }
+
+    private func expressionBadge(title: String, value: Float, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.75))
+                Spacer()
+                Text("\(Int((value * 100).rounded()))%")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundStyle(color)
+            }
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.14))
+                    Capsule().fill(color).frame(width: max(2, g.size.width * CGFloat(min(1, value))))
+                }
+            }
+            .frame(height: 4)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.black.opacity(0.72))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private func meterBar(value: Float) -> some View {
@@ -487,9 +575,14 @@ struct SpatialSoundscapeView: View {
 
                 Spacer()
 
-                Toggle("Flip Theremin", isOn: $engine.autoFlipThereminEnabled)
-                    .font(.system(size: 10, weight: .semibold))
-                    .tint(.cyan)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Toggle("Evolve Chords", isOn: $engine.autoEvolveHarmony)
+                        .font(.system(size: 10, weight: .semibold))
+                        .tint(.cyan)
+                    Toggle("Flip Theremin", isOn: $engine.autoFlipThereminEnabled)
+                        .font(.system(size: 10, weight: .semibold))
+                        .tint(.orange)
+                }
             }
 
             if engine.scale == .custom {
@@ -519,6 +612,12 @@ struct SpatialSoundscapeView: View {
 
             VStack(spacing: 6) {
                 labeledSlider(
+                    title: "THEREMIN PLAY RANGE",
+                    value: $engine.thereminRangeMeters,
+                    range: 0.22...1.20,
+                    display: String(format: "%.1f ft (%d cm)", engine.thereminRangeMeters * 3.28084, Int((engine.thereminRangeMeters * 100).rounded()))
+                )
+                labeledSlider(
                     title: "SCALE QUANTIZE / GLIDE",
                     value: $engine.pitchQuantizeAmount,
                     range: 0...1,
@@ -537,27 +636,27 @@ struct SpatialSoundscapeView: View {
     private var layersOrOrchestraSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             if engine.mode == .environmentalOrchestra {
-                Text("ENVIRONMENTAL ORCHESTRA (\(engine.orchestraVoices.count) ACTIVE)")
+                Text("CONDUCTED ORCHESTRA (\(engine.orchestraVoices.count) ROLES)")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.55))
 
                 if engine.orchestraVoices.isEmpty {
-                    Text("Sweep your room slowly so LiDAR classifies walls, tables, chairs & people.")
+                    Text("Aim at a wall, desk, chair, or person to spotlight their instrument.")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.65))
                 } else {
-                    ForEach(engine.orchestraVoices) { v in
+                    ForEach(Array(engine.orchestraVoices.enumerated()), id: \.element.id) { idx, v in
                         HStack {
-                            Text(v.label)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
+                            Text(idx == 0 ? "★ \(v.label)" : v.label)
+                                .font(.system(size: 11, weight: idx == 0 ? .bold : .medium))
+                                .foregroundStyle(idx == 0 ? .cyan : .white.opacity(0.85))
                             Spacer()
-                            Text(String(format: "%.1fm · %@ · %d%%", v.distanceMeters, MusicalPitchMapper.noteName(for: v.frequencyHz), Int(v.energy * 100)))
+                            Text(String(format: "%.1fm · %d%%", v.distanceMeters, Int(v.energy * 100)))
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(.cyan)
                         }
                         .padding(8)
-                        .background(Color.white.opacity(0.06))
+                        .background(Color.white.opacity(idx == 0 ? 0.12 : 0.05))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }

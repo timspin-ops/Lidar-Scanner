@@ -7,7 +7,7 @@ import UIKit
 import Vision
 import simd
 
-// MARK: - Testable Mapping Builder (All 5 Modes + Raw Reality vs Musical)
+// MARK: - Testable Mapping Builder (All 6 Modes + Evolving Harmony + Expression)
 
 enum SoundscapeMappingBuilder {
     struct ConfigSnapshot: Sendable {
@@ -18,9 +18,20 @@ enum SoundscapeMappingBuilder {
         var rootSemitone: Int = 0
         var customPitchClasses: Set<Int> = [0, 2, 4, 7, 9]
         var pitchQuantizeAmount: Float = 0.85
+        var thereminRangeMeters: Float = 0.34 // ~1.1 ft default close-range playability
+        var autoEvolveHarmony: Bool = true
+        var expressionCameraSource: ExpressionCameraSource = .frontTrueDepth
         var layers: [SoundscapeLayerConfig] = SoundscapeLayerConfig.defaultLayers
         var effects: AudioEffectsRack = .musicalDefault
         var isMuted: Bool = false
+    }
+
+    struct MappingOutput {
+        let packet: DSPControlPacket
+        let activeFrequencyHz: Float
+        let activeNoteLabel: String
+        let chordName: String
+        let conductingLabel: String
     }
 
     static func buildControlPacket(
@@ -28,101 +39,167 @@ enum SoundscapeMappingBuilder {
         motion: MotionAnalysisSnapshot,
         hands: HandTrackingSnapshot,
         orchestraVoices: [OrchestraVoiceTelemetry],
+        expression: ExpressionState = ExpressionState(),
+        sessionElapsed: TimeInterval = 0,
         touchPrimary: TrackedHandState?,
         touchSecondary: TrackedHandState?,
         impulseID: UInt32
-    ) -> (packet: DSPControlPacket, activeFrequencyHz: Float, activeNoteLabel: String) {
+    ) -> MappingOutput {
         var packet = DSPControlPacket()
         packet.effects = config.effects
         packet.isMuted = config.isMuted
-        packet.motionIntensity = motion.motionMagnitude
+        packet.motionIntensity = max(motion.motionMagnitude, expression.bodyEnergy)
         packet.motionDirectionX = motion.motionDirection.x
         packet.masterGain = 0.85
 
+        // Select harmonic mood dynamically from facial/body expression or bright sweeping motion
+        let mood: HarmonyMood
+        if config.mode == .expression {
+            if expression.smileAmount > expression.frownAmount + 0.10 {
+                mood = .brightMajor
+            } else if expression.frownAmount > expression.smileAmount + 0.10 {
+                mood = .deepMinor
+            } else {
+                mood = .neutral
+            }
+        } else if motion.motionMagnitude > 0.52 && motion.motionSmoothness > 0.62 {
+            mood = .brightMajor
+        } else {
+            mood = .neutral
+        }
+
+        let chord = HarmonicProgressionEngine.currentChord(
+            at: sessionElapsed,
+            autoEvolve: config.autoEvolveHarmony,
+            mood: mood,
+            baseRoot: config.rootSemitone,
+            lockedScale: config.scale
+        )
+        let activeScale = config.autoEvolveHarmony ? chord.scale : config.scale
+        let activeRoot = config.autoEvolveHarmony ? chord.rootSemitone : config.rootSemitone
+
         var headlineFreq: Float = 0
+        var conductingLabel = ""
 
         switch config.mode {
         case .motionSonification:
             let isRaw = (config.sonificationStyle == .rawReality)
             packet.bypassEffectsForRawMode = isRaw
 
-            // Distance (closer = higher pitch) mapped exponentially across 0.25...3.8 m
-            let proxNorm = max(0, min(1, 1.0 - (motion.proximityMeters - 0.25) / 3.55))
-            let rawHz = MusicalPitchMapper.exponentialFrequency(normalized: proxNorm, minHz: 73.42, octaves: 3.5)
-
-            let mainFreq: Float
             if isRaw {
-                mainFreq = rawHz
+                let proxNorm = max(0, min(1, 1.0 - (motion.proximityMeters - 0.25) / 3.55))
+                let rawHz = MusicalPitchMapper.exponentialFrequency(normalized: proxNorm, minHz: 73.42, octaves: 3.5)
+                let speedGain = min(0.92, motion.rawMagnitude * 1.45 + motion.motionSpeed * 0.28)
+                let cutoff = 300.0 + motion.motionSmoothness * 7500.0
+
+                var v0 = VoiceControlTarget()
+                v0.active = speedGain > 0.015
+                v0.engine = config.selectedEngine
+                v0.frequencyHz = rawHz
+                v0.gain = speedGain
+                v0.cutoffHz = cutoff
+                v0.resonance = 0.12
+                v0.timbre = max(0.08, min(0.95, motion.harmonicComplexity))
+                v0.pan = max(-0.92, min(0.92, motion.motionDirection.x))
+                v0.distanceMeters = motion.proximityMeters
+                v0.pitchGlideRate = 0.0025
+                v0.impulseID = impulseID
+                v0.impulseStrength = min(1.0, motion.motionMagnitude * 1.3)
+                packet[0] = v0
+                headlineFreq = rawHz
             } else {
-                mainFreq = MusicalPitchMapper.mapFrequency(
-                    rawHz,
-                    scale: config.scale,
-                    rootSemitone: config.rootSemitone,
-                    customPitchClasses: config.customPitchClasses,
-                    quantizeAmount: config.pitchQuantizeAmount
+                // Musical Motion Mode: layered ambient bed + motion-driven melodic voice + shimmer
+                let energy = max(motion.motionMagnitude, min(1.0, motion.motionSpeed * 0.45))
+
+                // Layer A: Deep breathing chord foundation pad
+                let padHz = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: 0, octave: 3)
+                var v0 = VoiceControlTarget()
+                v0.active = true
+                v0.engine = .ambientPad
+                v0.frequencyHz = padHz
+                v0.gain = min(0.46, 0.10 + energy * 0.36)
+                v0.cutoffHz = 420.0 + motion.motionSmoothness * 2200.0 + energy * 1600.0
+                v0.resonance = 0.24
+                v0.timbre = 0.42
+                v0.pan = max(-0.4, min(0.4, -motion.motionDirection.x * 0.35))
+                v0.pitchGlideRate = 0.00028
+                v0.releaseRate = 0.00007
+                packet[0] = v0
+
+                // Layer B: Expressive motion lead driven by HOW MUCH stuff moves + speed + height
+                let motionPitchNorm = max(
+                    0,
+                    min(
+                        1,
+                        motion.motionMagnitude * 0.55
+                        + min(1.0, motion.motionSpeed / 2.2) * 0.30
+                        + (motion.motionDirection.y * 0.15 + 0.15)
+                    )
                 )
-            }
-
-            // Motion speed -> volume
-            let speedGain = isRaw
-                ? min(0.92, motion.rawMagnitude * 1.45 + motion.motionSpeed * 0.28)
-                : min(0.88, max(motion.motionMagnitude * 0.85, motion.motionSpeed * 0.35))
-
-            let cutoff = isRaw
-                ? (300.0 + motion.motionSmoothness * 7500.0)
-                : (360.0 + motion.motionSmoothness * 5400.0 + motion.motionMagnitude * 2200.0)
-
-            var v0 = VoiceControlTarget()
-            v0.active = speedGain > 0.015
-            v0.engine = config.selectedEngine
-            v0.frequencyHz = mainFreq
-            v0.gain = speedGain
-            v0.cutoffHz = cutoff
-            v0.resonance = isRaw ? 0.12 : 0.28
-            v0.timbre = max(0.08, min(0.95, motion.harmonicComplexity))
-            v0.vibratoDepth = isRaw ? 0 : min(1.0, motion.motionSpeed * 0.25)
-            v0.pan = max(-0.92, min(0.92, motion.motionDirection.x))
-            v0.distanceMeters = motion.proximityMeters
-            v0.impulseID = impulseID
-            v0.impulseStrength = min(1.0, motion.motionMagnitude * 1.3)
-            packet[0] = v0
-            headlineFreq = mainFreq
-
-            // Periodic FFT movement harmonic voice
-            if motion.periodicityConfidence > 0.35 && motion.dominantMotionHz > 0.2 {
-                let fftNote = MusicalPitchMapper.frequencyFromPeriodicRate(
-                    motion.dominantMotionHz,
-                    scale: config.scale,
-                    rootSemitone: config.rootSemitone,
+                let rawLead = MusicalPitchMapper.exponentialFrequency(normalized: motionPitchNorm, minHz: 146.83, octaves: 2.6)
+                let tunedLead = MusicalPitchMapper.mapFrequency(
+                    rawLead,
+                    scale: activeScale,
+                    rootSemitone: activeRoot,
                     customPitchClasses: config.customPitchClasses,
-                    musical: !isRaw
+                    quantizeAmount: max(0.8, config.pitchQuantizeAmount)
                 )
+                let leadGain = min(0.75, energy * 0.85)
                 var v1 = VoiceControlTarget()
-                v1.active = speedGain > 0.03
-                v1.engine = isRaw ? .wavetable : .bell
-                v1.frequencyHz = fftNote
-                v1.gain = min(0.45, speedGain * motion.periodicityConfidence * 0.65)
-                v1.cutoffHz = 4200
-                v1.timbre = 0.55
-                v1.pan = -v0.pan * 0.5
+                v1.active = leadGain > 0.02
+                v1.engine = config.selectedEngine
+                v1.frequencyHz = tunedLead
+                v1.gain = leadGain
+                v1.cutoffHz = 520.0 + motion.motionSmoothness * 4600.0 + energy * 2200.0
+                v1.resonance = 0.28
+                v1.timbre = max(0.15, min(0.95, motion.harmonicComplexity))
+                v1.vibratoDepth = min(0.85, motion.motionSpeed * 0.22)
+                v1.pan = max(-0.88, min(0.88, motion.motionDirection.x))
                 v1.distanceMeters = motion.proximityMeters
+                v1.pitchGlideRate = 0.00045
+                v1.releaseRate = 0.00008
                 v1.impulseID = impulseID
-                v1.impulseStrength = motion.periodicityConfidence
+                v1.impulseStrength = min(1.0, energy * 1.2)
                 packet[1] = v1
-            }
+                headlineFreq = leadGain > 0.06 ? tunedLead : padHz
 
-            // Musical shimmer harmony fifth
-            if !isRaw && speedGain > 0.08 {
-                var v2 = VoiceControlTarget()
-                v2.active = true
-                v2.engine = .ambientPad
-                v2.frequencyHz = mainFreq * 1.4983
-                v2.gain = speedGain * 0.34
-                v2.cutoffHz = 2400
-                v2.timbre = 0.38
-                v2.pan = v0.pan * 0.4
-                v2.distanceMeters = motion.proximityMeters
-                packet[2] = v2
+                // Layer C: Sparkling upper-9th granular bloom during active sweeps
+                let sparkleGain = max(0, min(0.42, (energy - 0.12) * 0.55))
+                if sparkleGain > 0.02 {
+                    var v2 = VoiceControlTarget()
+                    v2.active = true
+                    v2.engine = .granularSynth
+                    v2.frequencyHz = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: 4, octave: 5)
+                    v2.gain = sparkleGain
+                    v2.cutoffHz = 3600
+                    v2.timbre = min(0.95, 0.35 + energy * 0.5)
+                    v2.pan = -v1.pan * 0.5
+                    v2.pitchGlideRate = 0.00035
+                    v2.releaseRate = 0.00006
+                    packet[2] = v2
+                }
+
+                // Layer D: Periodic FFT harmonic chime
+                if motion.periodicityConfidence > 0.35 && motion.dominantMotionHz > 0.2 && energy > 0.05 {
+                    let fftNote = MusicalPitchMapper.frequencyFromPeriodicRate(
+                        motion.dominantMotionHz,
+                        scale: activeScale,
+                        rootSemitone: activeRoot,
+                        customPitchClasses: config.customPitchClasses,
+                        musical: true
+                    )
+                    var v3 = VoiceControlTarget()
+                    v3.active = true
+                    v3.engine = .bell
+                    v3.frequencyHz = fftNote
+                    v3.gain = min(0.42, energy * motion.periodicityConfidence * 0.60)
+                    v3.cutoffHz = 4400
+                    v3.timbre = 0.58
+                    v3.pan = -v1.pan * 0.65
+                    v3.impulseID = impulseID
+                    v3.impulseStrength = motion.periodicityConfidence
+                    packet[3] = v3
+                }
             }
 
         case .multiLayer:
@@ -130,33 +207,39 @@ enum SoundscapeMappingBuilder {
             for (slotIdx, layer) in config.layers.prefix(DSPControlPacket.maxVoices).enumerated() {
                 guard layer.enabled else { continue }
                 let metrics = motion.zones[layer.zone] ?? ZoneMotionMetrics()
-                let proxNorm = max(0, min(1, 1.0 - (metrics.proximityMeters - 0.25) / 3.4))
-                let octaveMul = powf(2.0, Float(layer.octaveOffset))
-                let baseHz = MusicalPitchMapper.exponentialFrequency(normalized: proxNorm, minHz: 98.0, octaves: 2.5) * octaveMul
+                let degreeIdx = layer.id % 5
+                let baseOctave = max(2, min(6, 4 + layer.octaveOffset))
+                let chordBase = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: degreeIdx, octave: baseOctave)
+
+                // Subtle height/proximity melodic inflection inside each spatial zone, snapped to evolving chord scale
+                let melodicLift = powf(2.0, (metrics.verticalCenter - 0.5) * 0.6)
                 let tunedHz = MusicalPitchMapper.mapFrequency(
-                    baseHz,
-                    scale: config.scale,
-                    rootSemitone: config.rootSemitone,
+                    chordBase * melodicLift,
+                    scale: activeScale,
+                    rootSemitone: activeRoot,
                     customPitchClasses: config.customPitchClasses,
-                    quantizeAmount: max(0.7, config.pitchQuantizeAmount)
+                    quantizeAmount: 1.0
                 )
 
-                let layerGain = min(0.75, (0.04 + metrics.energy * 0.85) * layer.volume)
+                let baseIdle: Float = (layer.engine == .ambientPad || layer.engine == .drone) ? 0.06 : 0.0
+                let layerGain = min(0.75, (baseIdle + metrics.energy * 0.85) * layer.volume)
                 var v = VoiceControlTarget()
                 v.active = layerGain > 0.015
                 v.engine = layer.engine
                 v.frequencyHz = tunedHz
                 v.gain = layerGain
-                v.cutoffHz = 420.0 + metrics.velocity * 2600.0 + motion.motionSmoothness * 1400.0
-                v.resonance = 0.25
-                v.timbre = max(0.15, min(0.95, 0.28 + metrics.energy * 0.65))
+                v.cutoffHz = 420.0 + metrics.velocity * 2600.0 + motion.motionSmoothness * 1600.0
+                v.resonance = 0.24
+                v.timbre = max(0.18, min(0.95, 0.30 + metrics.energy * 0.62))
                 v.pan = layer.zone.defaultPan
                 v.distanceMeters = metrics.proximityMeters
+                v.pitchGlideRate = 0.00035
+                v.releaseRate = 0.00007
                 v.impulseID = impulseID
                 v.impulseStrength = metrics.energy
                 packet[slotIdx] = v
 
-                if headlineFreq == 0 || metrics.energy > 0.2 {
+                if headlineFreq == 0 || metrics.energy > 0.18 {
                     headlineFreq = tunedHz
                 }
             }
@@ -164,20 +247,22 @@ enum SoundscapeMappingBuilder {
         case .theremin:
             packet.bypassEffectsForRawMode = false
             let activeHand = (touchPrimary?.detected == true) ? touchPrimary! : hands.primaryHand
+            let minD: Float = 0.06
+            let maxD = max(0.20, config.thereminRangeMeters)
 
             if activeHand.detected {
-                let distNorm = max(0, min(1, 1.0 - (activeHand.distanceMeters - 0.14) / 1.21))
-                let rawHz = MusicalPitchMapper.exponentialFrequency(normalized: distNorm, minHz: 110.0, octaves: 3.2)
+                let distNorm = max(0, min(1, (maxD - max(minD, activeHand.distanceMeters)) / (maxD - minD)))
+                let rawHz = MusicalPitchMapper.exponentialFrequency(normalized: distNorm, minHz: 130.81, octaves: 3.0)
                 let tunedHz = MusicalPitchMapper.mapFrequency(
                     rawHz,
-                    scale: config.scale,
-                    rootSemitone: config.rootSemitone,
+                    scale: activeScale,
+                    rootSemitone: activeRoot,
                     customPitchClasses: config.customPitchClasses,
                     quantizeAmount: config.pitchQuantizeAmount
                 )
 
-                let vol = max(0.06, min(0.92, activeHand.heightNormalized * 0.92))
-                let vib = min(1.35, activeHand.velocity * 0.45)
+                let vol = max(0.08, min(0.92, activeHand.heightNormalized * 0.92))
+                let vib = min(1.35, activeHand.velocity * 0.42)
                 let fxDrive = min(1.0, activeHand.acceleration * 0.12)
                 packet.motionIntensity = max(packet.motionIntensity, fxDrive)
 
@@ -186,16 +271,31 @@ enum SoundscapeMappingBuilder {
                 v0.engine = config.selectedEngine
                 v0.frequencyHz = tunedHz
                 v0.gain = vol
-                v0.cutoffHz = 800.0 + activeHand.heightNormalized * 4800.0 + activeHand.pinchOpenness * 1800.0
+                v0.cutoffHz = 700.0 + activeHand.heightNormalized * 4600.0 + activeHand.pinchOpenness * 1800.0
                 v0.resonance = 0.22
                 v0.timbre = max(0.15, min(0.95, activeHand.pinchOpenness))
                 v0.vibratoDepth = vib
-                v0.vibratoRateHz = 5.4
+                v0.vibratoRateHz = 5.2
                 v0.pan = (activeHand.screenPosition.x - 0.5) * 1.4
                 v0.distanceMeters = activeHand.distanceMeters
+                v0.pitchGlideRate = 0.00075
+                v0.releaseRate = 0.00010
                 v0.impulseID = impulseID
                 v0.impulseStrength = vol
                 packet[0] = v0
+
+                // Soft warm evolving chord bed underneath the Theremin melody
+                var v1 = VoiceControlTarget()
+                v1.active = true
+                v1.engine = .ambientPad
+                v1.frequencyHz = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: 0, octave: 3)
+                v1.gain = min(0.32, vol * 0.36)
+                v1.cutoffHz = 1600
+                v1.timbre = 0.38
+                v1.pitchGlideRate = 0.00025
+                v1.releaseRate = 0.00006
+                packet[1] = v1
+
                 headlineFreq = tunedHz
             }
 
@@ -203,24 +303,26 @@ enum SoundscapeMappingBuilder {
             packet.bypassEffectsForRawMode = false
             let handA = (touchPrimary?.detected == true) ? touchPrimary! : hands.primaryHand
             let handB = (touchSecondary?.detected == true) ? touchSecondary! : hands.secondaryHand
+            let minD: Float = 0.06
+            let maxD = max(0.20, config.thereminRangeMeters)
 
             if handA.detected {
-                let distNorm = max(0, min(1, 1.0 - (handA.distanceMeters - 0.14) / 1.21))
-                let rawHz = MusicalPitchMapper.exponentialFrequency(normalized: distNorm, minHz: 110.0, octaves: 3.4)
+                let distNorm = max(0, min(1, (maxD - max(minD, handA.distanceMeters)) / (maxD - minD)))
+                let rawHz = MusicalPitchMapper.exponentialFrequency(normalized: distNorm, minHz: 130.81, octaves: 3.1)
                 let tunedHz = MusicalPitchMapper.mapFrequency(
                     rawHz,
-                    scale: config.scale,
-                    rootSemitone: config.rootSemitone,
+                    scale: activeScale,
+                    rootSemitone: activeRoot,
                     customPitchClasses: config.customPitchClasses,
                     quantizeAmount: config.pitchQuantizeAmount
                 )
 
                 let vol = handB.detected
-                    ? max(0.04, min(0.95, handB.heightNormalized * 0.95))
-                    : max(0.06, min(0.88, handA.heightNormalized * 0.88))
+                    ? max(0.06, min(0.95, handB.heightNormalized * 0.95))
+                    : max(0.08, min(0.88, handA.heightNormalized * 0.88))
 
                 let timbreB = handB.detected
-                    ? max(0.08, min(0.98, 1.0 - (handB.distanceMeters - 0.14) / 1.1))
+                    ? max(0.10, min(0.98, (maxD - max(minD, handB.distanceMeters)) / (maxD - minD)))
                     : handA.pinchOpenness
 
                 let fxDrive = handB.detected
@@ -236,64 +338,177 @@ enum SoundscapeMappingBuilder {
                 v0.cutoffHz = 550.0 + timbreB * 6400.0
                 v0.resonance = 0.25
                 v0.timbre = timbreB
-                v0.vibratoDepth = min(1.4, handA.velocity * 0.5)
-                v0.vibratoRateHz = 5.6
-                v0.pan = (handA.screenPosition.x - 0.5) * 1.3
+                v0.vibratoDepth = min(1.35, handA.velocity * 0.45)
+                v0.vibratoRateHz = 5.4
+                v0.pan = (handA.screenPosition.x - 0.5) * 1.2
                 v0.distanceMeters = handA.distanceMeters
+                v0.pitchGlideRate = 0.00075
+                v0.releaseRate = 0.00009
                 v0.impulseID = impulseID
                 v0.impulseStrength = vol
                 packet[0] = v0
 
-                if handB.detected && timbreB > 0.35 {
+                // Choir harmonic harmony sculpted by Hand B
+                if handB.detected {
                     var v1 = VoiceControlTarget()
                     v1.active = true
                     v1.engine = .choir
-                    v1.frequencyHz = tunedHz * 0.5
-                    v1.gain = vol * (timbreB - 0.35) * 0.65
-                    v1.cutoffHz = 1800 + timbreB * 2200
+                    v1.frequencyHz = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: 1, octave: 4)
+                    v1.gain = min(0.45, vol * (0.18 + timbreB * 0.45))
+                    v1.cutoffHz = 1400 + timbreB * 3200
                     v1.timbre = handB.pinchOpenness
-                    v1.pan = (handB.screenPosition.x - 0.5) * 1.3
+                    v1.pan = (handB.screenPosition.x - 0.5) * 1.2
                     v1.distanceMeters = handB.distanceMeters
+                    v1.pitchGlideRate = 0.00035
                     packet[1] = v1
                 }
+
+                // Soft root drone bed
+                var v2 = VoiceControlTarget()
+                v2.active = true
+                v2.engine = .drone
+                v2.frequencyHz = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: 0, octave: 3)
+                v2.gain = min(0.28, vol * 0.30)
+                v2.cutoffHz = 1100
+                v2.pitchGlideRate = 0.00025
+                packet[2] = v2
 
                 headlineFreq = tunedHz
             }
 
         case .environmentalOrchestra:
             packet.bypassEffectsForRawMode = false
+            // Deduplicated, spotlight-conducted voices strictly locked to the evolving chord progression
             for (idx, voice) in orchestraVoices.prefix(DSPControlPacket.maxVoices).enumerated() {
-                let tunedHz = MusicalPitchMapper.mapFrequency(
-                    voice.frequencyHz,
-                    scale: config.scale,
-                    rootSemitone: config.rootSemitone,
-                    customPitchClasses: config.customPitchClasses,
-                    quantizeAmount: max(0.85, config.pitchQuantizeAmount)
+                let isSpotlight = (idx == 0)
+                let roleGain = isSpotlight
+                    ? min(0.72, 0.18 + voice.energy * 0.65)
+                    : min(0.26, max(0, voice.energy - 0.14) * 0.35)
+
+                guard roleGain > 0.015 else { continue }
+
+                let tunedHz = HarmonicProgressionEngine.chordFrequency(
+                    chord: chord,
+                    degreeIndex: voice.role.chordDegreeIndex,
+                    octave: voice.role.chordOctave
                 )
 
                 var v = VoiceControlTarget()
-                v.active = voice.energy > 0.02
+                v.active = true
                 v.engine = voice.role.defaultEngine
                 v.frequencyHz = tunedHz
-                v.gain = min(0.68, voice.energy * 0.65)
-                v.cutoffHz = 550.0 + voice.energy * 4200.0
+                v.gain = roleGain
+                v.cutoffHz = isSpotlight ? (900.0 + voice.energy * 4200.0) : 1400.0
                 v.resonance = 0.22
-                v.timbre = max(0.18, min(0.92, voice.energy * 0.9))
-                v.pan = max(-0.95, min(0.95, voice.azimuth))
+                v.timbre = max(0.22, min(0.90, voice.energy * 0.85))
+                v.pan = max(-0.92, min(0.92, voice.azimuth))
                 v.azimuth = voice.azimuth
                 v.distanceMeters = voice.distanceMeters
+                v.pitchGlideRate = 0.0003
+                v.releaseRate = 0.00006
                 v.impulseID = impulseID
                 v.impulseStrength = voice.energy
                 packet[idx] = v
 
-                if idx == 0 || voice.energy > 0.35 {
+                if isSpotlight {
                     headlineFreq = tunedHz
+                    conductingLabel = voice.label
                 }
             }
+
+        case .expression:
+            packet.bypassEffectsForRawMode = false
+
+            // Combine TrueDepth / Rear body expression with optional touch-play fallback
+            var activeExpr = expression
+            if let tp = touchPrimary, tp.detected {
+                activeExpr.detected = true
+                activeExpr.smileAmount = tp.screenPosition.x > 0.55 ? (tp.screenPosition.x - 0.55) * 2.1 : 0
+                activeExpr.frownAmount = tp.screenPosition.x < 0.45 ? (0.45 - tp.screenPosition.x) * 2.1 : 0
+                activeExpr.mouthOpenAmount = tp.heightNormalized
+                activeExpr.browRaiseAmount = tp.heightNormalized * 0.8
+                activeExpr.headTilt = (tp.screenPosition.x - 0.5) * 1.4
+                activeExpr.armSpread = 0.5
+            }
+
+            let mouth = activeExpr.mouthOpenAmount
+            let brow = activeExpr.browRaiseAmount
+            let smile = activeExpr.smileAmount
+            let frown = activeExpr.frownAmount
+            let presence: Float = activeExpr.detected ? 1.0 : 0.35
+
+            // Voice 0: Warm evolving chord foundation pad (brightens with smile & mouth open)
+            let padFreq = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: 0, octave: 3)
+            var v0 = VoiceControlTarget()
+            v0.active = true
+            v0.engine = .ambientPad
+            v0.frequencyHz = padFreq
+            v0.gain = min(0.58, (0.20 + mouth * 0.36 + smile * 0.14) * presence)
+            v0.cutoffHz = 450.0 + mouth * 5200.0 + activeExpr.armSpread * 1800.0
+            v0.resonance = 0.25
+            v0.timbre = max(0.20, min(0.95, 0.32 + mouth * 0.45 + smile * 0.25))
+            v0.pan = activeExpr.headTilt * 0.35
+            v0.pitchGlideRate = 0.0003
+            v0.releaseRate = 0.00006
+            packet[0] = v0
+
+            // Voice 1: Expressive Vocal Choir (mouth shapes vowel formants & bloom, tilt pans 3rd/5th)
+            let choirDeg = smile > frown ? 1 : (frown > 0.2 ? 3 : 2)
+            let choirFreq = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: choirDeg, octave: 4)
+            var v1 = VoiceControlTarget()
+            v1.active = activeExpr.detected
+            v1.engine = (config.selectedEngine == .ambientPad || config.selectedEngine == .drone) ? .choir : config.selectedEngine
+            v1.frequencyHz = choirFreq
+            v1.gain = min(0.72, (0.14 + mouth * 0.62) * presence)
+            v1.cutoffHz = 520.0 + mouth * 6200.0
+            v1.resonance = 0.22
+            v1.timbre = max(0.08, min(0.95, mouth * 0.82 + smile * 0.18))
+            v1.vibratoDepth = min(0.9, activeExpr.bodyEnergy * 0.45 + smile * 0.25)
+            v1.pan = max(-0.85, min(0.85, -activeExpr.headTilt * 0.75))
+            v1.pitchGlideRate = 0.0004
+            v1.releaseRate = 0.00008
+            packet[1] = v1
+
+            // Voice 2: Upper-octave shimmer bells lifted by raised eyebrows or raised arms
+            let shimmerEnergy = max(brow, activeExpr.armHeight > 0.55 ? (activeExpr.armHeight - 0.55) * 2.0 : 0)
+            if shimmerEnergy > 0.15 {
+                var v2 = VoiceControlTarget()
+                v2.active = true
+                v2.engine = .bell
+                v2.frequencyHz = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: 4, octave: 5)
+                v2.gain = min(0.42, shimmerEnergy * 0.45)
+                v2.cutoffHz = 5200
+                v2.timbre = 0.65
+                v2.pan = activeExpr.headTilt * 0.65
+                v2.impulseID = impulseID
+                v2.impulseStrength = shimmerEnergy
+                packet[2] = v2
+            }
+
+            // Voice 3: Deep minor/sadness cello drone foundation when frowning
+            if frown > 0.12 {
+                var v3 = VoiceControlTarget()
+                v3.active = true
+                v3.engine = .drone
+                v3.frequencyHz = HarmonicProgressionEngine.chordFrequency(chord: chord, degreeIndex: 0, octave: 2)
+                v3.gain = min(0.48, 0.16 + frown * 0.35)
+                v3.cutoffHz = 480 + mouth * 1200
+                v3.timbre = min(0.7, frown * 0.8)
+                v3.pitchGlideRate = 0.00025
+                packet[3] = v3
+            }
+
+            headlineFreq = activeExpr.detected ? choirFreq : padFreq
         }
 
         let note = headlineFreq > 16 ? MusicalPitchMapper.noteName(for: headlineFreq) : "—"
-        return (packet, headlineFreq, note)
+        return MappingOutput(
+            packet: packet,
+            activeFrequencyHz: headlineFreq,
+            activeNoteLabel: note,
+            chordName: chord.name,
+            conductingLabel: conductingLabel
+        )
     }
 }
 
@@ -304,16 +519,21 @@ private final class SoundscapePipelineBridge: @unchecked Sendable {
     let dsp: MultiVoiceSoundscapeDSP
     let motionAnalyzer = LiDARMotionAnalyzer()
     let handTracker = HandThereminTracker()
+    let expressionTracker = ExpressionTracker()
     let personQueue = DispatchQueue(label: "com.timspinops.lumascan.personcheck", qos: .utility)
 
     var configSnapshot = SoundscapeMappingBuilder.ConfigSnapshot()
     var sharedTinyBoost: Float = 1.8
+    var sessionStartTime: TimeInterval = Date().timeIntervalSinceReferenceDate
     var lastCameraPosition: SIMD3<Float>?
+    var lastCameraTransform: simd_float4x4 = matrix_identity_float4x4
     var latestMotion = MotionAnalysisSnapshot()
     var latestOrchestra: [OrchestraVoiceTelemetry] = []
     var latestAnchors: [UUID: LiDARMotionAnalyzer.RawOrchestraAnchor] = [:]
     var latestHeadlineFreq: Float = 0
     var latestHeadlineNote: String = "—"
+    var latestChordName: String = "Cmaj9"
+    var latestConductingLabel: String = ""
     var impulseCounter: UInt32 = 1
     var lastImpulseAt: TimeInterval = 0
     var lastOrchestraUpdate: TimeInterval = 0
@@ -333,13 +553,30 @@ private final class SoundscapePipelineBridge: @unchecked Sendable {
 @MainActor
 final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelegate {
     // Instrument Controls
-    @Published var mode: SoundscapeMode = .motionSonification { didSet { syncConfigSnapshot() } }
+    @Published var mode: SoundscapeMode = .motionSonification {
+        didSet {
+            syncConfigSnapshot()
+            if oldValue != mode {
+                reconfigureARSessionForCurrentMode()
+            }
+        }
+    }
     @Published var sonificationStyle: SonificationStyle = .musical { didSet { syncConfigSnapshot() } }
     @Published var selectedEngine: SynthEngineType = .ambientPad { didSet { syncConfigSnapshot() } }
     @Published var scale: MusicalScale = .pentatonic { didSet { syncConfigSnapshot() } }
     @Published var rootSemitone: Int = 0 { didSet { syncConfigSnapshot() } }
     @Published var customPitchClasses: Set<Int> = [0, 2, 4, 7, 9] { didSet { syncConfigSnapshot() } }
     @Published var pitchQuantizeAmount: Float = 0.85 { didSet { syncConfigSnapshot() } }
+    @Published var thereminRangeMeters: Float = 0.34 { didSet { syncConfigSnapshot() } }
+    @Published var autoEvolveHarmony: Bool = true { didSet { syncConfigSnapshot() } }
+    @Published var expressionCameraSource: ExpressionCameraSource = .frontTrueDepth {
+        didSet {
+            syncConfigSnapshot()
+            if mode == .expression && oldValue != expressionCameraSource {
+                reconfigureARSessionForCurrentMode()
+            }
+        }
+    }
     @Published var tinyMovementBoost: Float = 1.8 { didSet { syncTinyBoost() } }
     @Published var layers: [SoundscapeLayerConfig] = SoundscapeLayerConfig.defaultLayers { didSet { syncConfigSnapshot() } }
     @Published var effects: AudioEffectsRack = .musicalDefault { didSet { syncConfigSnapshot() } }
@@ -350,14 +587,17 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
     @Published var showCameraFeed: Bool = true
     @Published var autoFlipThereminEnabled: Bool = true
     @Published var isUpsideDownThereminActive: Bool = false
-    @Published var statusBanner: String = "Wave hands or sweep LiDAR through your room"
+    @Published var statusBanner: String = "Sweep or wave in space — chords & layers evolve with you"
 
     // Live UI Telemetry (updated at 30 Hz from real-time pipeline)
     @Published var motionSnapshot = MotionAnalysisSnapshot()
     @Published var handSnapshot = HandTrackingSnapshot()
     @Published var orchestraVoices: [OrchestraVoiceTelemetry] = []
+    @Published var expressionState = ExpressionState()
     @Published var activeFrequencyHz: Float = 0
     @Published var activeNoteLabel: String = "—"
+    @Published var currentChordLabel: String = "Cmaj9"
+    @Published var conductingLabel: String = ""
     @Published var waveformSamples: [Float] = Array(repeating: 0, count: 64)
     @Published var meterLeft: Float = 0
     @Published var meterRight: Float = 0
@@ -371,12 +611,21 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         #endif
     }()
 
+    let isTrueDepthSupported: Bool = {
+        #if !targetEnvironment(simulator)
+        return ARFaceTrackingConfiguration.isSupported
+        #else
+        return false
+        #endif
+    }()
+
     let arSession = ARSession()
     nonisolated private let bridge = SoundscapePipelineBridge(sampleRate: 44100.0)
 
     private var audioEngine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private let motionManager = CMMotionManager()
+    private var isRunningSession = false
 
     // CoreMotion flip hysteresis
     private var previousModeBeforeFlip: SoundscapeMode?
@@ -392,15 +641,21 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
 
     func start() {
         UIApplication.shared.isIdleTimerDisabled = true
+        bridge.lock.lock()
+        bridge.sessionStartTime = Date().timeIntervalSinceReferenceDate
+        bridge.lock.unlock()
         bridge.motionAnalyzer.reset()
         bridge.handTracker.reset()
+        bridge.expressionTracker.reset()
+        isRunningSession = true
         startAudioEngine()
-        startARSession()
+        reconfigureARSessionForCurrentMode()
         startCoreMotion()
         startUITimer()
     }
 
     func stop() {
+        isRunningSession = false
         uiRefreshTimer?.invalidate()
         uiRefreshTimer = nil
         motionManager.stopDeviceMotionUpdates()
@@ -417,12 +672,13 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
     func updateTouches(primary: CGPoint?, secondary: CGPoint?, canvasSize: CGSize) {
         let w = max(1, Float(canvasSize.width))
         let h = max(1, Float(canvasSize.height))
+        let maxRange = max(0.20, thereminRangeMeters)
 
         let pHand: TrackedHandState?
         if let p = primary {
             let nx = max(0, min(1, Float(p.x) / w))
             let ny = max(0, min(1, Float(p.y) / h))
-            let dist = 0.16 + (1.0 - nx) * 0.95
+            let dist = 0.07 + (1.0 - nx) * (maxRange - 0.07)
             pHand = TrackedHandState(
                 detected: true,
                 screenPosition: SIMD2<Float>(nx, ny),
@@ -440,10 +696,11 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         if let s = secondary {
             let nx = max(0, min(1, Float(s.x) / w))
             let ny = max(0, min(1, Float(s.y) / h))
+            let dist = 0.07 + (1.0 - nx) * (maxRange - 0.07)
             sHand = TrackedHandState(
                 detected: true,
                 screenPosition: SIMD2<Float>(nx, ny),
-                distanceMeters: 0.18 + (1.0 - nx) * 0.90,
+                distanceMeters: dist,
                 heightNormalized: max(0, min(1, 1.0 - ny)),
                 velocity: 0.35,
                 acceleration: 0.8,
@@ -474,6 +731,9 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
             rootSemitone: rootSemitone,
             customPitchClasses: customPitchClasses,
             pitchQuantizeAmount: pitchQuantizeAmount,
+            thereminRangeMeters: thereminRangeMeters,
+            autoEvolveHarmony: autoEvolveHarmony,
+            expressionCameraSource: expressionCameraSource,
             layers: layers,
             effects: effects,
             isMuted: isMuted
@@ -497,8 +757,10 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         bridge.lock.lock()
         let tp = bridge.touchPrimary
         let ts = bridge.touchSecondary
+        let startTime = bridge.sessionStartTime
         bridge.lock.unlock()
 
+        let elapsed = max(0, Date().timeIntervalSinceReferenceDate - startTime)
         var motion = MotionAnalysisSnapshot()
         if let tp, tp.detected {
             motion.motionMagnitude = 0.65
@@ -510,20 +772,21 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
             motion.harmonicComplexity = 0.65
             let targetZone: SpatialZone = tp.screenPosition.x < 0.35 ? .left : (tp.screenPosition.x > 0.65 ? .right : .center)
             for z in SpatialZone.allCases {
-                let isHit = (z == targetZone) || (z == .near && tp.distanceMeters < 0.65) || (z == .far && tp.distanceMeters >= 0.65)
+                let isHit = (z == targetZone) || (z == .near && tp.distanceMeters < 0.22) || (z == .far && tp.distanceMeters >= 0.22)
                 motion.zones[z] = ZoneMotionMetrics(
-                    energy: isHit ? 0.72 : 0.08,
+                    energy: isHit ? 0.78 : 0.06,
                     proximityMeters: tp.distanceMeters,
                     velocity: isHit ? 1.1 : 0.1,
+                    verticalCenter: tp.heightNormalized,
                     centroid: tp.screenPosition
                 )
             }
         }
 
         let syntheticOrchestra: [OrchestraVoiceTelemetry] = [
-            OrchestraVoiceTelemetry(id: "sim-wall", role: .wall, label: "Wall · Ambient Pad", screenPosition: SIMD2<Float>(0.20, 0.42), azimuth: -0.6, distanceMeters: 2.1, energy: 0.42, frequencyHz: OrchestraRole.wall.baseFrequencyHz),
-            OrchestraVoiceTelemetry(id: "sim-desk", role: .desk, label: "Desk · Bell Tones", screenPosition: SIMD2<Float>(0.50, 0.64), azimuth: 0.0, distanceMeters: 1.1, energy: tp != nil ? 0.68 : 0.28, frequencyHz: OrchestraRole.desk.baseFrequencyHz),
-            OrchestraVoiceTelemetry(id: "sim-chair", role: .chair, label: "Chair · Warm Bass", screenPosition: SIMD2<Float>(0.78, 0.55), azimuth: 0.55, distanceMeters: 1.6, energy: 0.36, frequencyHz: OrchestraRole.chair.baseFrequencyHz)
+            OrchestraVoiceTelemetry(id: "sim-desk", role: .desk, label: "Desk · Bell Tones", screenPosition: SIMD2<Float>(0.50, 0.58), azimuth: 0.0, distanceMeters: 1.1, energy: tp != nil ? 0.78 : 0.42, frequencyHz: OrchestraRole.desk.baseFrequencyHz),
+            OrchestraVoiceTelemetry(id: "sim-wall", role: .wall, label: "Wall · Ambient Pad", screenPosition: SIMD2<Float>(0.20, 0.42), azimuth: -0.6, distanceMeters: 2.1, energy: 0.24, frequencyHz: OrchestraRole.wall.baseFrequencyHz),
+            OrchestraVoiceTelemetry(id: "sim-chair", role: .chair, label: "Chair · Warm Bass", screenPosition: SIMD2<Float>(0.78, 0.55), azimuth: 0.55, distanceMeters: 1.6, energy: 0.18, frequencyHz: OrchestraRole.chair.baseFrequencyHz)
         ]
 
         bridge.lock.lock()
@@ -542,6 +805,8 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
             motion: motion,
             hands: bridge.handTracker.currentSnapshot(),
             orchestraVoices: orch,
+            expression: bridge.expressionTracker.currentState(),
+            sessionElapsed: elapsed,
             touchPrimary: tp,
             touchSecondary: ts,
             impulseID: imp
@@ -549,6 +814,8 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         bridge.dsp.updateControl(mapped.packet)
         activeFrequencyHz = mapped.activeFrequencyHz
         activeNoteLabel = mapped.activeNoteLabel
+        currentChordLabel = mapped.chordName
+        conductingLabel = mapped.conductingLabel
         if cfg.mode == .environmentalOrchestra {
             orchestraVoices = orch
         }
@@ -619,14 +886,27 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         isAudioRunning = false
     }
 
-    // MARK: - ARKit Setup
+    // MARK: - ARKit Dynamic Switching (World LiDAR vs Front TrueDepth)
 
-    private func startARSession() {
+    private func reconfigureARSessionForCurrentMode() {
+        guard isRunningSession else { return }
+        bridge.expressionTracker.reset()
+        bridge.handTracker.reset()
+
         #if !targetEnvironment(simulator)
+        if mode == .expression && expressionCameraSource == .frontTrueDepth && isTrueDepthSupported {
+            let faceConfig = ARFaceTrackingConfiguration()
+            faceConfig.maximumNumberOfTrackedFaces = 1
+            arSession.run(faceConfig, options: [.resetTracking, .removeExistingAnchors])
+            statusBanner = "TrueDepth Face Active — smile (Major), frown (Minor), open mouth (Filter)"
+            return
+        }
+
         guard ARWorldTrackingConfiguration.isSupported else {
             statusBanner = "Touch the glowing field to play Spatial Soundscape"
             return
         }
+
         let config = ARWorldTrackingConfiguration()
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
             config.frameSemantics.insert(.smoothedSceneDepth)
@@ -639,8 +919,14 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         config.planeDetection = [.horizontal, .vertical]
         config.environmentTexturing = .none
         arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
+
+        if mode == .expression {
+            statusBanner = "Point rear camera at someone — arms, posture & smile shape the music"
+        } else {
+            statusBanner = mode.subtitle
+        }
         #else
-        statusBanner = "Simulator Pad Active — drag fingers on canvas to perform"
+        statusBanner = "Simulator Pad Active — drag 1 or 2 fingers on canvas to perform"
         #endif
     }
 
@@ -654,7 +940,7 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
             let now = data.timestamp
             let gy = data.gravity.y // +1.0 = phone held upside down
 
-            guard self.autoFlipThereminEnabled else {
+            guard self.autoFlipThereminEnabled, self.mode != .expression else {
                 if self.isUpsideDownThereminActive {
                     self.isUpsideDownThereminActive = false
                     if let prev = self.previousModeBeforeFlip {
@@ -675,7 +961,7 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
                                 self.mode = .theremin
                             }
                             self.isUpsideDownThereminActive = true
-                            self.statusBanner = "Upside-Down Theremin Active — wave hand in front of LiDAR"
+                            self.statusBanner = "Upside-Down Theremin Active — play within 1 ft of LiDAR"
                         }
                     } else {
                         self.upsideDownSince = now
@@ -713,14 +999,19 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
                 let orch = self.bridge.latestOrchestra
                 let freq = self.bridge.latestHeadlineFreq
                 let note = self.bridge.latestHeadlineNote
+                let chord = self.bridge.latestChordName
+                let conduct = self.bridge.latestConductingLabel
                 self.bridge.lock.unlock()
 
                 let audioTel = self.bridge.dsp.snapshotTelemetry()
                 self.motionSnapshot = m
                 self.handSnapshot = self.bridge.handTracker.currentSnapshot()
+                self.expressionState = self.bridge.expressionTracker.currentState()
                 self.orchestraVoices = orch
                 self.activeFrequencyHz = freq
                 self.activeNoteLabel = note
+                self.currentChordLabel = chord
+                self.conductingLabel = conduct
                 self.waveformSamples = audioTel.waveform
                 self.meterLeft = audioTel.meterLeft
                 self.meterRight = audioTel.meterRight
@@ -747,8 +1038,19 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
     }
 
     nonisolated private func updateAnchorRegistry(_ anchors: [ARAnchor]) {
+        bridge.lock.lock()
+        let camTransform = bridge.lastCameraTransform
+        bridge.lock.unlock()
+
         var additions: [UUID: LiDARMotionAnalyzer.RawOrchestraAnchor] = [:]
         for anchor in anchors {
+            #if !targetEnvironment(simulator)
+            if let face = anchor as? ARFaceAnchor {
+                bridge.expressionTracker.updateFromFaceAnchor(face, cameraTransform: camTransform)
+                continue
+            }
+            #endif
+
             if let plane = anchor as? ARPlaneAnchor {
                 let role: OrchestraRole
                 switch plane.classification {
@@ -796,6 +1098,8 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         bridge.lock.lock()
         let cfg = bridge.configSnapshot
         let boost = bridge.sharedTinyBoost
+        let elapsed = max(0, Date().timeIntervalSinceReferenceDate - bridge.sessionStartTime)
+        bridge.lastCameraTransform = camTransform
         let camDelta: Float
         if let prev = bridge.lastCameraPosition {
             camDelta = simd_dot(camPos - prev, camForward)
@@ -832,7 +1136,14 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
                 gridWidth: bridge.motionAnalyzer.gridWidth,
                 gridHeight: bridge.motionAnalyzer.gridHeight,
                 timestamp: frame.timestamp,
-                preferDualHand: cfg.mode == .dualHandTheremin
+                preferDualHand: cfg.mode == .dualHandTheremin,
+                maxRangeMeters: cfg.thereminRangeMeters
+            )
+        } else if cfg.mode == .expression && cfg.expressionCameraSource == .rearPerson {
+            bridge.expressionTracker.submitRearPersonFrame(
+                pixelBuffer: frame.capturedImage,
+                depthBuffer: depthData?.depthMap,
+                timestamp: frame.timestamp
             )
         }
 
@@ -869,6 +1180,7 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         }
 
         let hands = bridge.handTracker.currentSnapshot()
+        let expr = bridge.expressionTracker.currentState()
 
         bridge.lock.lock()
         if motion.motionMagnitude > 0.28 && (frame.timestamp - bridge.lastImpulseAt) > 0.14 {
@@ -889,6 +1201,8 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
             motion: motion,
             hands: hands,
             orchestraVoices: orchVoices,
+            expression: expr,
+            sessionElapsed: elapsed,
             touchPrimary: tp,
             touchSecondary: ts,
             impulseID: imp
@@ -898,6 +1212,8 @@ final class SpatialSoundscapeEngine: NSObject, ObservableObject, ARSessionDelega
         bridge.lock.lock()
         bridge.latestHeadlineFreq = mapped.activeFrequencyHz
         bridge.latestHeadlineNote = mapped.activeNoteLabel
+        bridge.latestChordName = mapped.chordName
+        bridge.latestConductingLabel = mapped.conductingLabel
         bridge.lock.unlock()
     }
 

@@ -50,6 +50,8 @@ struct VoiceControlTarget {
     var impulseID: UInt32 = 0
     var impulseStrength: Float = 0.0
     var spatialEnabled: Bool = true
+    var pitchGlideRate: Float = 0.0005
+    var releaseRate: Float = 0.00009
 }
 
 struct DSPControlPacket {
@@ -286,12 +288,14 @@ private final class SynthVoiceDSP {
             triggerStrike(strength: target.impulseStrength)
         }
 
-        // Smooth parameters per sample
-        smoothFreq += (max(24.0, min(3800.0, target.frequencyHz)) - smoothFreq) * 0.0028
-        smoothGain += (targetGain - smoothGain) * 0.0022
-        smoothCutoff += (max(70.0, min(16000.0, target.cutoffHz)) - smoothCutoff) * 0.0025
-        smoothTimbre += (max(0.0, min(1.0, target.timbre)) - smoothTimbre) * 0.0025
-        smoothPan += (max(-1.0, min(1.0, target.pan)) - smoothPan) * 0.0022
+        // Smooth parameters per sample (portamento glide & lush ambient release tail)
+        let glide = max(0.0001, min(0.01, target.pitchGlideRate))
+        let gainRate = targetGain >= smoothGain ? Float(0.00085) : max(0.00003, min(0.005, target.releaseRate))
+        smoothFreq += (max(24.0, min(3800.0, target.frequencyHz)) - smoothFreq) * glide
+        smoothGain += (targetGain - smoothGain) * gainRate
+        smoothCutoff += (max(70.0, min(16000.0, target.cutoffHz)) - smoothCutoff) * 0.0012
+        smoothTimbre += (max(0.0, min(1.0, target.timbre)) - smoothTimbre) * 0.0012
+        smoothPan += (max(-1.0, min(1.0, target.pan)) - smoothPan) * 0.0012
 
         // Vibrato + slow LFO
         vibratoPhase += target.vibratoRateHz * invSampleRate

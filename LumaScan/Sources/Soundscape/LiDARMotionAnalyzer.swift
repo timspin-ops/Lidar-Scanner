@@ -182,6 +182,8 @@ final class LiDARMotionAnalyzer {
         // Accumulators for the 5 Spatial Zones
         var zoneEnergy = [Float](repeating: 0, count: 5)       // 0:L, 1:C, 2:R, 3:Near, 4:Far
         var zoneCount = [Int](repeating: 0, count: 5)
+        var zoneActiveCount = [Int](repeating: 0, count: 5)
+        var zonePeakActivity = [Float](repeating: 0, count: 5)
         var zoneMinDepth = [Float](repeating: 5.0, count: 5)
         var zoneCentroid = [SIMD2<Float>](repeating: .zero, count: 5)
         var zoneWeightSum = [Float](repeating: 0, count: 5)
@@ -229,6 +231,10 @@ final class LiDARMotionAnalyzer {
                 let hZone = nx < 0.35 ? 0 : (nx > 0.65 ? 2 : 1)
                 zoneEnergy[hZone] += cellActivity
                 zoneCount[hZone] += 1
+                if cellActivity > 0.02 {
+                    zoneActiveCount[hZone] += 1
+                    zonePeakActivity[hZone] = max(zonePeakActivity[hZone], cellActivity)
+                }
                 zoneMinDepth[hZone] = min(zoneMinDepth[hZone], curr)
                 zoneCentroid[hZone] += SIMD2<Float>(nx, ny) * max(0.02, cellActivity)
                 zoneWeightSum[hZone] += max(0.02, cellActivity)
@@ -236,6 +242,10 @@ final class LiDARMotionAnalyzer {
                 let dZone = curr < 1.25 ? 3 : 4
                 zoneEnergy[dZone] += cellActivity
                 zoneCount[dZone] += 1
+                if cellActivity > 0.02 {
+                    zoneActiveCount[dZone] += 1
+                    zonePeakActivity[dZone] = max(zonePeakActivity[dZone], cellActivity)
+                }
                 zoneMinDepth[dZone] = min(zoneMinDepth[dZone], curr)
                 zoneCentroid[dZone] += SIMD2<Float>(nx, ny) * max(0.02, cellActivity)
                 zoneWeightSum[dZone] += max(0.02, cellActivity)
@@ -303,18 +313,27 @@ final class LiDARMotionAnalyzer {
             computeDominantFrequency()
         }
 
-        // Build per-zone telemetry dictionary
+        // Build per-zone telemetry dictionary (active-cluster aware so a moving hand drives a zone cleanly)
         let zoneOrder: [SpatialZone] = [.left, .center, .right, .near, .far]
         var zoneMap: [SpatialZone: ZoneMotionMetrics] = [:]
         for (i, z) in zoneOrder.enumerated() {
             let cnt = Float(max(1, zoneCount[i]))
-            let rawE = min(1.0, (zoneEnergy[i] / cnt) * 3.8)
+            let activeCnt = zoneActiveCount[i]
+            let rawE: Float
+            if activeCnt >= 2 {
+                let activeMean = zoneEnergy[i] / Float(activeCnt)
+                let coverageBoost = min(1.0, Float(activeCnt) / max(8.0, cnt * 0.08))
+                rawE = min(1.0, (activeMean * 0.65 + zonePeakActivity[i] * 0.35) * (0.45 + 0.55 * coverageBoost))
+            } else {
+                rawE = min(1.0, (zoneEnergy[i] / cnt) * 3.8)
+            }
             let cen = zoneWeightSum[i] > 0.001 ? (zoneCentroid[i] / zoneWeightSum[i]) : z.normalizedAnchor
             let prox = max(0.15, min(4.5, zoneMinDepth[i]))
             zoneMap[z] = ZoneMotionMetrics(
                 energy: rawE,
                 proximityMeters: prox,
                 velocity: min(2.5, rawE * (1.2 + smoothedSpeed * 0.5)),
+                verticalCenter: max(0, min(1, 1.0 - cen.y)),
                 centroid: cen
             )
         }
@@ -466,7 +485,6 @@ final class LiDARMotionAnalyzer {
             let deformShift = simd_length(anchor.extent - prev.lastExtent)
             let motionBurst = min(1.0, (centerShift * 8.0 + deformShift * 12.0) / safeDt * 0.08)
 
-            // Even static architectural surfaces retain subtle breathing presence when in front of user
             let toAnchor = anchor.worldCenter - SIMD3<Float>(
                 cameraTransform.columns.3.x,
                 cameraTransform.columns.3.y,
@@ -475,15 +493,6 @@ final class LiDARMotionAnalyzer {
             let distance = max(0.3, simd_length(toAnchor))
             let dir = toAnchor / distance
             let forwardDot = simd_dot(dir, camForward)
-            let presenceBase: Float = forwardDot > 0.2 ? min(0.55, 1.0 / (1.0 + distance * 0.38)) : 0.08
-            let targetEnergy = min(1.0, max(presenceBase * 0.65, motionBurst + presenceBase * 0.45))
-            let smoothedEnergy = prev.smoothedEnergy * 0.78 + targetEnergy * 0.22
-
-            anchorStates[anchor.id] = TrackedAnchorState(
-                lastCenter: anchor.worldCenter,
-                lastExtent: anchor.extent,
-                smoothedEnergy: smoothedEnergy
-            )
 
             // Compute azimuth (-pi/2 left ... +pi/2 right) and normalized screen projection
             let localPos4 = invCam * SIMD4<Float>(anchor.worldCenter.x, anchor.worldCenter.y, anchor.worldCenter.z, 1.0)
@@ -498,6 +507,19 @@ final class LiDARMotionAnalyzer {
                 sx = azimuth < 0 ? 0.08 : 0.92
                 sy = 0.55
             }
+
+            // Center-aim spotlight gating: pointing directly at an object brings its instrument forward
+            let centerDistSq = (sx - 0.5) * (sx - 0.5) + (sy - 0.5) * (sy - 0.5)
+            let spotlight = forwardDot > 0.25 ? expf(-centerDistSq * 5.0) : 0.0
+            let distFactor = min(1.0, 1.4 / (1.0 + distance * 0.45))
+            let targetEnergy = min(1.0, max(spotlight * distFactor * 0.85, motionBurst * 0.95 + spotlight * 0.12))
+            let smoothedEnergy = prev.smoothedEnergy * 0.78 + targetEnergy * 0.22
+
+            anchorStates[anchor.id] = TrackedAnchorState(
+                lastCenter: anchor.worldCenter,
+                lastExtent: anchor.extent,
+                smoothedEnergy: smoothedEnergy
+            )
 
             // Distance & deformation modulate harmonic pitch offset gracefully
             let pitchRatio = max(0.5, min(2.0, 1.5 - distance * 0.16 + deformShift * 1.5))
@@ -522,11 +544,19 @@ final class LiDARMotionAnalyzer {
             anchorStates.removeValue(forKey: key)
         }
 
-        // Prioritize loudest/closest active voices (max 6 simultaneous orchestra instruments)
-        results.sort { ($0.energy / max(0.4, $0.distanceMeters)) > ($1.energy / max(0.4, $1.distanceMeters)) }
-        if results.count > 6 {
-            results = Array(results.prefix(6))
+        // Deduplicate by role (keep clearest spotlight anchor per instrument role) so surfaces never clash
+        var bestByRole: [OrchestraRole: OrchestraVoiceTelemetry] = [:]
+        for item in results {
+            if let existing = bestByRole[item.role] {
+                if item.energy > existing.energy {
+                    bestByRole[item.role] = item
+                }
+            } else {
+                bestByRole[item.role] = item
+            }
         }
-        return results
+        var deduped = Array(bestByRole.values)
+        deduped.sort { $0.energy > $1.energy }
+        return deduped
     }
 }

@@ -4,7 +4,8 @@ import Vision
 import simd
 
 /// Tracks up to two human hands using Vision pose detection fused with LiDAR depth,
-/// plus automatic foreground LiDAR blob fallback for dark rooms / Theremin play.
+/// plus automatic close-range dual-blob LiDAR depth segmentation when hands are very close
+/// or in low light.
 final class HandThereminTracker {
     private let visionQueue = DispatchQueue(label: "com.timspinops.lumascan.handtracker", qos: .userInteractive)
     private let stateLock = NSLock()
@@ -31,7 +32,7 @@ final class HandThereminTracker {
     }
 
     /// Runs Vision hand pose tracking asynchronously on `capturedImage` fused with `depthBuffer`,
-    /// or computes a fast LiDAR foreground fallback when no hand skeleton is detected.
+    /// supplemented by left/right close-range LiDAR depth blobs so 1ft single & dual-hand play works reliably.
     func submitFrame(
         pixelBuffer: CVPixelBuffer,
         depthBuffer: CVPixelBuffer?,
@@ -39,7 +40,8 @@ final class HandThereminTracker {
         gridWidth: Int,
         gridHeight: Int,
         timestamp: TimeInterval,
-        preferDualHand: Bool
+        preferDualHand: Bool,
+        maxRangeMeters: Float = 0.36
     ) {
         stateLock.lock()
         if isProcessingVision {
@@ -60,29 +62,10 @@ final class HandThereminTracker {
             let request = VNDetectHumanHandPoseRequest()
             request.maximumHandCount = preferDualHand ? 2 : 1
 
+            var observations: [VNHumanHandPoseObservation] = []
             let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                self.applyDepthFallback(
-                    fallbackGrid: fallbackGrid,
-                    gridWidth: gridWidth,
-                    gridHeight: gridHeight,
-                    timestamp: timestamp
-                )
-                return
-            }
-
-            let observations = request.results ?? []
-            if observations.isEmpty {
-                self.applyDepthFallback(
-                    fallbackGrid: fallbackGrid,
-                    gridWidth: gridWidth,
-                    gridHeight: gridHeight,
-                    timestamp: timestamp
-                )
-                return
-            }
+            try? handler.perform([request])
+            observations = request.results ?? []
 
             var rawHands: [TrackedHandState] = []
             for obs in observations {
@@ -91,23 +74,58 @@ final class HandThereminTracker {
                 }
             }
 
-            if rawHands.isEmpty {
-                self.applyDepthFallback(
+            var usedFallback = false
+            let depthThreshold = max(0.24, maxRangeMeters + 0.14)
+
+            if preferDualHand {
+                if rawHands.count < 2 {
+                    let blobs = Self.extractDualDepthBlobs(
+                        fallbackGrid: fallbackGrid,
+                        gridWidth: gridWidth,
+                        gridHeight: gridHeight,
+                        maxRangeMeters: depthThreshold
+                    )
+                    if rawHands.isEmpty {
+                        if let r = blobs.rightHand { rawHands.append(r); usedFallback = true }
+                        if let l = blobs.leftHand { rawHands.append(l); usedFallback = true }
+                    } else if rawHands.count == 1 {
+                        let existing = rawHands[0]
+                        if existing.screenPosition.x >= 0.5, let l = blobs.leftHand {
+                            rawHands.append(l)
+                            usedFallback = true
+                        } else if existing.screenPosition.x < 0.5, let r = blobs.rightHand {
+                            rawHands.append(r)
+                            usedFallback = true
+                        }
+                    }
+                }
+            } else if rawHands.isEmpty {
+                if let nearest = Self.extractNearestForegroundBlob(
                     fallbackGrid: fallbackGrid,
                     gridWidth: gridWidth,
                     gridHeight: gridHeight,
-                    timestamp: timestamp
-                )
+                    maxRangeMeters: depthThreshold
+                ) {
+                    rawHands.append(nearest)
+                    usedFallback = true
+                }
+            }
+
+            self.stateLock.lock()
+            defer { self.stateLock.unlock() }
+
+            let dt = max(1.0 / 60.0, min(0.25, Float(timestamp - self.lastVisionTimestamp)))
+            self.lastVisionTimestamp = timestamp
+
+            if rawHands.isEmpty {
+                self.previousPrimary.detected = false
+                self.previousSecondary.detected = false
+                self.latestSnapshot = HandTrackingSnapshot()
                 return
             }
 
-            // Consistent left/right assignment for dual-hand performance:
             // Right-most hand = Hand A (Pitch), Left-most hand = Hand B (Volume & Timbre)
             rawHands.sort { $0.screenPosition.x > $1.screenPosition.x }
-
-            self.stateLock.lock()
-            let dt = max(1.0 / 60.0, min(0.25, Float(timestamp - self.lastVisionTimestamp)))
-            self.lastVisionTimestamp = timestamp
 
             let primary = self.smoothHand(rawHands[0], previous: &self.previousPrimary, dt: dt)
             var secondary = TrackedHandState()
@@ -121,11 +139,120 @@ final class HandThereminTracker {
                 primaryHand: primary,
                 secondaryHand: secondary,
                 handCount: rawHands.count,
-                usedDepthFallback: false
+                usedDepthFallback: usedFallback
             )
-            self.stateLock.unlock()
         }
     }
+
+    // MARK: - LiDAR Foreground Blob Segmentation (Testable)
+
+    static func extractNearestForegroundBlob(
+        fallbackGrid: [Float],
+        gridWidth: Int,
+        gridHeight: Int,
+        maxRangeMeters: Float
+    ) -> TrackedHandState? {
+        guard fallbackGrid.count == gridWidth * gridHeight, gridWidth > 0, gridHeight > 0 else {
+            return nil
+        }
+
+        var samples: [Float] = []
+        var weightedPos = SIMD2<Float>.zero
+        var weightSum: Float = 0
+
+        for gy in 0..<gridHeight {
+            for gx in 0..<gridWidth {
+                let d = fallbackGrid[gy * gridWidth + gx]
+                if d > 0.06 && d <= maxRangeMeters {
+                    let w = max(0.05, maxRangeMeters - d)
+                    samples.append(d)
+                    weightedPos += SIMD2<Float>(
+                        (Float(gx) + 0.5) / Float(gridWidth),
+                        (Float(gy) + 0.5) / Float(gridHeight)
+                    ) * w
+                    weightSum += w
+                }
+            }
+        }
+
+        guard samples.count >= 3, weightSum > 0.01 else { return nil }
+        samples.sort()
+        let dist = samples[samples.count / 4]
+        let center = weightedPos / weightSum
+        return TrackedHandState(
+            detected: true,
+            screenPosition: center,
+            distanceMeters: dist,
+            heightNormalized: max(0, min(1, 1.0 - center.y)),
+            velocity: 0,
+            acceleration: 0,
+            pinchOpenness: 0.6
+        )
+    }
+
+    static func extractDualDepthBlobs(
+        fallbackGrid: [Float],
+        gridWidth: Int,
+        gridHeight: Int,
+        maxRangeMeters: Float
+    ) -> (rightHand: TrackedHandState?, leftHand: TrackedHandState?) {
+        guard fallbackGrid.count == gridWidth * gridHeight, gridWidth > 0, gridHeight > 0 else {
+            return (nil, nil)
+        }
+
+        var leftSamples: [Float] = []
+        var leftPos = SIMD2<Float>.zero
+        var leftWeight: Float = 0
+
+        var rightSamples: [Float] = []
+        var rightPos = SIMD2<Float>.zero
+        var rightWeight: Float = 0
+
+        let splitCol = gridWidth / 2
+        for gy in 0..<gridHeight {
+            for gx in 0..<gridWidth {
+                let d = fallbackGrid[gy * gridWidth + gx]
+                guard d > 0.06 && d <= maxRangeMeters else { continue }
+                let w = max(0.05, maxRangeMeters - d)
+                let pt = SIMD2<Float>(
+                    (Float(gx) + 0.5) / Float(gridWidth),
+                    (Float(gy) + 0.5) / Float(gridHeight)
+                )
+                if gx < splitCol {
+                    leftSamples.append(d)
+                    leftPos += pt * w
+                    leftWeight += w
+                } else {
+                    rightSamples.append(d)
+                    rightPos += pt * w
+                    rightWeight += w
+                }
+            }
+        }
+
+        func makeHand(samples: inout [Float], posSum: SIMD2<Float>, weight: Float) -> TrackedHandState? {
+            guard samples.count >= 3, weight > 0.01 else { return nil }
+            samples.sort()
+            let dist = samples[samples.count / 4]
+            let center = posSum / weight
+            return TrackedHandState(
+                detected: true,
+                screenPosition: center,
+                distanceMeters: dist,
+                heightNormalized: max(0, min(1, 1.0 - center.y)),
+                velocity: 0,
+                acceleration: 0,
+                pinchOpenness: 0.6
+            )
+        }
+
+        return (
+            rightHand: makeHand(samples: &rightSamples, posSum: rightPos, weight: rightWeight),
+            leftHand: makeHand(samples: &leftSamples, posSum: leftPos, weight: leftWeight)
+        )
+    }
+
+    // MARK: - Vision + Depth Fusion
 
     private func extractHandState(
         from observation: VNHumanHandPoseObservation,
@@ -136,8 +263,13 @@ final class HandThereminTracker {
         let palmKeys: [VNHumanHandPoseObservation.JointName] = [.middleMCP, .indexMCP, .wrist]
         var palmPts: [SIMD2<Float>] = []
         for k in palmKeys {
-            if let pt = points[k], pt.confidence > 0.25 {
-                // Vision .right normalized coordinates -> portrait top-left screen (0...1)
+            if let pt = points[k], pt.confidence > 0.18 {
+                palmPts.append(SIMD2<Float>(Float(pt.location.x), Float(1.0 - pt.location.y)))
+            }
+        }
+        // Fallback to ANY visible finger/knuckle joint when close-up palm/wrist is partially cropped
+        if palmPts.isEmpty {
+            for (_, pt) in points where pt.confidence > 0.15 {
                 palmPts.append(SIMD2<Float>(Float(pt.location.x), Float(1.0 - pt.location.y)))
             }
         }
@@ -151,20 +283,19 @@ final class HandThereminTracker {
         if let depthBuffer, let sampled = sampleDepthMedian(atScreenPoint: center, depthBuffer: depthBuffer) {
             depth = sampled
         } else {
-            // Monocular fallback scale using apparent hand span
             let wrist = points[.wrist]
             let tip = points[.middleTip]
-            if let w = wrist, let t = tip, w.confidence > 0.2, t.confidence > 0.2 {
+            if let w = wrist, let t = tip, w.confidence > 0.15, t.confidence > 0.15 {
                 let span = hypotf(Float(t.location.x - w.location.x), Float(t.location.y - w.location.y))
-                depth = max(0.18, min(1.8, 0.14 / max(0.05, span)))
+                depth = max(0.08, min(1.8, 0.14 / max(0.05, span)))
             } else {
-                depth = 0.60
+                depth = 0.28
             }
         }
 
         var pinchOpenness: Float = 0.5
         if let thumb = points[.thumbTip], let index = points[.indexTip],
-           thumb.confidence > 0.2, index.confidence > 0.2 {
+           thumb.confidence > 0.15, index.confidence > 0.15 {
             let pinchDist = hypotf(
                 Float(thumb.location.x - index.location.x),
                 Float(thumb.location.y - index.location.y)
@@ -175,7 +306,7 @@ final class HandThereminTracker {
         return TrackedHandState(
             detected: true,
             screenPosition: center,
-            distanceMeters: max(0.14, min(2.0, depth)),
+            distanceMeters: max(0.06, min(2.0, depth)),
             heightNormalized: max(0, min(1, 1.0 - center.y)),
             velocity: 0,
             acceleration: 0,
@@ -196,7 +327,6 @@ final class HandThereminTracker {
         let floatsPerRow = CVPixelBufferGetBytesPerRow(depthBuffer) / MemoryLayout<Float>.stride
         let ptr = base.assumingMemoryBound(to: Float.self)
 
-        // Portrait screen (sx, sy) -> sensor (u = sy, v = 1 - sx)
         let cx = min(w - 1, max(0, Int(pt.y * Float(w))))
         let cy = min(h - 1, max(0, Int((1.0 - pt.x) * Float(h))))
 
@@ -207,79 +337,14 @@ final class HandThereminTracker {
                 let x = min(w - 1, max(0, cx + dx))
                 let y = min(h - 1, max(0, cy + dy))
                 let d = ptr[y * floatsPerRow + x]
-                if d.isFinite && d > 0.10 && d < 2.2 {
+                if d.isFinite && d > 0.06 && d < 2.2 {
                     samples.append(d)
                 }
             }
         }
         guard !samples.isEmpty else { return nil }
         samples.sort()
-        // Use lower-quartile bias so background behind fingers doesn't pull depth away
         return samples[samples.count / 4]
-    }
-
-    private func applyDepthFallback(
-        fallbackGrid: [Float],
-        gridWidth: Int,
-        gridHeight: Int,
-        timestamp: TimeInterval
-    ) {
-        var nearestDepth: Float = 1.25
-        var weightedPos = SIMD2<Float>.zero
-        var weightSum: Float = 0
-
-        if fallbackGrid.count == gridWidth * gridHeight {
-            for gy in 0..<gridHeight {
-                for gx in 0..<gridWidth {
-                    let d = fallbackGrid[gy * gridWidth + gx]
-                    if d > 0.12 && d < 1.15 {
-                        let w = max(0, 1.15 - d)
-                        nearestDepth = min(nearestDepth, d)
-                        weightedPos += SIMD2<Float>(
-                            (Float(gx) + 0.5) / Float(gridWidth),
-                            (Float(gy) + 0.5) / Float(gridHeight)
-                        ) * w
-                        weightSum += w
-                    }
-                }
-            }
-        }
-
-        stateLock.lock()
-        defer { stateLock.unlock() }
-
-        let dt = max(1.0 / 60.0, min(0.25, Float(timestamp - lastVisionTimestamp)))
-        lastVisionTimestamp = timestamp
-
-        if weightSum > 0.08 {
-            let center = weightedPos / weightSum
-            let raw = TrackedHandState(
-                detected: true,
-                screenPosition: center,
-                distanceMeters: nearestDepth,
-                heightNormalized: max(0, min(1, 1.0 - center.y)),
-                velocity: 0,
-                acceleration: 0,
-                pinchOpenness: 0.6
-            )
-            let primary = smoothHand(raw, previous: &previousPrimary, dt: dt)
-            previousSecondary.detected = false
-            latestSnapshot = HandTrackingSnapshot(
-                primaryHand: primary,
-                secondaryHand: TrackedHandState(),
-                handCount: 1,
-                usedDepthFallback: true
-            )
-        } else {
-            previousPrimary.detected = false
-            previousSecondary.detected = false
-            latestSnapshot = HandTrackingSnapshot(
-                primaryHand: TrackedHandState(),
-                secondaryHand: TrackedHandState(),
-                handCount: 0,
-                usedDepthFallback: false
-            )
-        }
     }
 
     private func smoothHand(
@@ -293,7 +358,7 @@ final class HandThereminTracker {
         }
 
         let posAlpha: Float = 0.42
-        let depthAlpha: Float = 0.36
+        let depthAlpha: Float = 0.38
 
         let smoothedPos = previous.screenPosition * (1 - posAlpha) + raw.screenPosition * posAlpha
         let smoothedDepth = previous.distanceMeters * (1 - depthAlpha) + raw.distanceMeters * depthAlpha

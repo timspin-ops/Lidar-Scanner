@@ -209,6 +209,7 @@ final class SoundscapeTests: XCTestCase {
         var musicalConfig = rawConfig
         musicalConfig.sonificationStyle = .musical
         musicalConfig.pitchQuantizeAmount = 1.0
+        musicalConfig.autoEvolveHarmony = false
 
         let musicalOut = SoundscapeMappingBuilder.buildControlPacket(
             config: musicalConfig,
@@ -226,5 +227,153 @@ final class SoundscapeTests: XCTestCase {
         let midi = MusicalPitchMapper.frequencyToMIDI(musicalOut.activeFrequencyHz)
         let pc = ((Int(round(midi)) % 12) + 12) % 12
         XCTAssertTrue([0, 2, 4, 7, 9].contains(pc))
+    }
+
+    func testHarmonicProgressionEvolvesChordsAndAdaptsToMood() {
+        let step0 = HarmonicProgressionEngine.currentChord(
+            at: 0.0,
+            autoEvolve: true,
+            mood: .neutral,
+            baseRoot: 0,
+            lockedScale: .pentatonic
+        )
+        let step1 = HarmonicProgressionEngine.currentChord(
+            at: 8.5,
+            autoEvolve: true,
+            mood: .neutral,
+            baseRoot: 0,
+            lockedScale: .pentatonic
+        )
+        let laterCycle = HarmonicProgressionEngine.currentChord(
+            at: 48.0,
+            autoEvolve: true,
+            mood: .neutral,
+            baseRoot: 0,
+            lockedScale: .pentatonic
+        )
+
+        XCTAssertNotEqual(step0.name, step1.name, "Chord progression should evolve smoothly over time")
+        XCTAssertNotEqual(step0.rootSemitone, laterCycle.rootSemitone, "Longer cycles should modulate keys rather than repeating endlessly")
+
+        let happy = HarmonicProgressionEngine.currentChord(at: 0, autoEvolve: true, mood: .brightMajor, baseRoot: 0, lockedScale: .major)
+        let sad = HarmonicProgressionEngine.currentChord(at: 0, autoEvolve: true, mood: .deepMinor, baseRoot: 0, lockedScale: .minor)
+        XCTAssertNotEqual(happy.name, sad.name)
+        XCTAssertEqual(happy.mood, .brightMajor)
+        XCTAssertEqual(sad.mood, .deepMinor)
+    }
+
+    func testThereminOneFootSensitivityAndDualHandDepthBlobs() {
+        let w = 32
+        let h = 24
+        var grid = [Float](repeating: 2.5, count: w * h)
+
+        // Simulate left hand at ~28cm (cols 3...8) and right hand at ~18cm (cols 22...27)
+        for gy in 8..<15 {
+            for gx in 3..<9 {
+                grid[gy * w + gx] = 0.28
+            }
+            for gx in 22..<28 {
+                grid[gy * w + gx] = 0.18
+            }
+        }
+
+        let blobs = HandThereminTracker.extractDualDepthBlobs(
+            fallbackGrid: grid,
+            gridWidth: w,
+            gridHeight: h,
+            maxRangeMeters: 0.48
+        )
+        XCTAssertNotNil(blobs.leftHand, "Left close-range hand should be detected")
+        XCTAssertNotNil(blobs.rightHand, "Right close-range hand should be detected")
+
+        var cfg = SoundscapeMappingBuilder.ConfigSnapshot()
+        cfg.mode = .dualHandTheremin
+        cfg.thereminRangeMeters = 0.34 // ~1.1 ft max range
+        cfg.autoEvolveHarmony = false
+        cfg.scale = .chromatic
+        cfg.pitchQuantizeAmount = 0.0
+
+        let hands = HandTrackingSnapshot(
+            primaryHand: blobs.rightHand!,
+            secondaryHand: blobs.leftHand!,
+            handCount: 2,
+            usedDepthFallback: true
+        )
+        let outClose = SoundscapeMappingBuilder.buildControlPacket(
+            config: cfg,
+            motion: MotionAnalysisSnapshot(),
+            hands: hands,
+            orchestraVoices: [],
+            touchPrimary: nil,
+            touchSecondary: nil,
+            impulseID: 1
+        )
+        XCTAssertTrue(outClose.packet.voice0.active)
+        XCTAssertTrue(outClose.packet.voice1.active, "Second hand should activate choir harmony layer")
+        XCTAssertGreaterThan(outClose.activeFrequencyHz, 350.0, "18cm inside 34cm 1-foot Theremin range should reach high playable pitch")
+    }
+
+    func testExpressionModeSmileMajorFrownMinorAndMouthFilter() {
+        var cfg = SoundscapeMappingBuilder.ConfigSnapshot()
+        cfg.mode = .expression
+        cfg.autoEvolveHarmony = true
+
+        let smilingClosed = ExpressionState(
+            detected: true,
+            source: .frontTrueDepth,
+            smileAmount: 0.85,
+            frownAmount: 0.0,
+            mouthOpenAmount: 0.05,
+            browRaiseAmount: 0.2,
+            headTilt: 0.0,
+            distanceMeters: 0.45,
+            armSpread: 0,
+            armHeight: 0.5,
+            bodyEnergy: 0.3,
+            moodLabel: "Radiant · Major"
+        )
+        let frowningOpen = ExpressionState(
+            detected: true,
+            source: .frontTrueDepth,
+            smileAmount: 0.0,
+            frownAmount: 0.85,
+            mouthOpenAmount: 0.90,
+            browRaiseAmount: 0.1,
+            headTilt: 0.0,
+            distanceMeters: 0.45,
+            armSpread: 0,
+            armHeight: 0.5,
+            bodyEnergy: 0.4,
+            moodLabel: "Dramatic · Minor"
+        )
+
+        let outSmile = SoundscapeMappingBuilder.buildControlPacket(
+            config: cfg,
+            motion: MotionAnalysisSnapshot(),
+            hands: HandTrackingSnapshot(),
+            orchestraVoices: [],
+            expression: smilingClosed,
+            sessionElapsed: 0,
+            touchPrimary: nil,
+            touchSecondary: nil,
+            impulseID: 1
+        )
+        let outFrown = SoundscapeMappingBuilder.buildControlPacket(
+            config: cfg,
+            motion: MotionAnalysisSnapshot(),
+            hands: HandTrackingSnapshot(),
+            orchestraVoices: [],
+            expression: frowningOpen,
+            sessionElapsed: 0,
+            touchPrimary: nil,
+            touchSecondary: nil,
+            impulseID: 2
+        )
+
+        XCTAssertTrue(outSmile.chordName.contains("maj"), "Smiling should select a bright Major chord (\(outSmile.chordName))")
+        XCTAssertTrue(outFrown.chordName.contains("m9") || outFrown.chordName.contains("m"), "Frowning should shift into Minor harmony (\(outFrown.chordName))")
+        XCTAssertGreaterThan(outFrown.packet.voice1.cutoffHz, outSmile.packet.voice1.cutoffHz * 2.0, "Open mouth should sweep vocal filter cutoff significantly wider")
+        XCTAssertGreaterThan(outFrown.packet.voice1.gain, outSmile.packet.voice1.gain, "Open mouth should swell expression volume")
+        XCTAssertTrue(outFrown.packet.voice3.active, "Frown should activate deep minor drone voice")
     }
 }

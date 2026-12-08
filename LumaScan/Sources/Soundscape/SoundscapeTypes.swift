@@ -3,12 +3,13 @@ import simd
 
 // MARK: - Spatial Soundscape Modes
 
-enum SoundscapeMode: String, CaseIterable, Identifiable {
+enum SoundscapeMode: String, CaseIterable, Identifiable, Sendable {
     case motionSonification = "Motion"
     case multiLayer = "Layers"
     case theremin = "Theremin"
     case dualHandTheremin = "Dual Hand"
     case environmentalOrchestra = "Orchestra"
+    case expression = "Expression"
 
     var id: String { rawValue }
 
@@ -19,16 +20,18 @@ enum SoundscapeMode: String, CaseIterable, Identifiable {
         case .theremin: return "THEREMIN"
         case .dualHandTheremin: return "DUAL HAND"
         case .environmentalOrchestra: return "ORCHESTRA"
+        case .expression: return "EXPRESS"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .motionSonification: return "Direct depth-delta motion & frequency sonification"
+        case .motionSonification: return "Motion speed & energy turned into evolving multi-layer sound"
         case .multiLayer: return "5 spatial zones driving pads, strings, bass & particles"
-        case .theremin: return "Single-hand aerial pitch & volume (auto-flips upside down)"
+        case .theremin: return "Close-range 1 ft aerial pitch & volume (auto-flips upside down)"
         case .dualHandTheremin: return "Two-hand expressive pitch, volume & timbre performance"
-        case .environmentalOrchestra: return "Room objects & walls transformed into live instruments"
+        case .environmentalOrchestra: return "Conduct walls, furniture & people like a living orchestra"
+        case .expression: return "TrueDepth face & body expression into evolving ambient music"
         }
     }
 
@@ -39,11 +42,34 @@ enum SoundscapeMode: String, CaseIterable, Identifiable {
         case .theremin: return "hand.raised.fill"
         case .dualHandTheremin: return "hands.sparkles.fill"
         case .environmentalOrchestra: return "pianokeys"
+        case .expression: return "face.smiling.inverse"
         }
     }
 }
 
-enum SonificationStyle: String, CaseIterable, Identifiable {
+enum ExpressionCameraSource: String, CaseIterable, Identifiable, Sendable {
+    case frontTrueDepth = "TrueDepth Face"
+    case rearPerson = "Point at Person"
+
+    var id: String { rawValue }
+}
+
+struct ExpressionState: Equatable, Sendable {
+    var detected: Bool = false
+    var source: ExpressionCameraSource = .frontTrueDepth
+    var smileAmount: Float = 0
+    var frownAmount: Float = 0
+    var mouthOpenAmount: Float = 0
+    var browRaiseAmount: Float = 0
+    var headTilt: Float = 0
+    var distanceMeters: Float = 0.55
+    var armSpread: Float = 0
+    var armHeight: Float = 0.5
+    var bodyEnergy: Float = 0
+    var moodLabel: String = "Listening…"
+}
+
+enum SonificationStyle: String, CaseIterable, Identifiable, Sendable {
     case rawReality = "Raw Reality"
     case musical = "Musical"
 
@@ -52,14 +78,14 @@ enum SonificationStyle: String, CaseIterable, Identifiable {
     var tagline: String {
         switch self {
         case .rawReality: return "Hear the scene — raw mathematical mapping, zero artistic filter"
-        case .musical: return "Turn motion into music — smoothed, scale-tuned & spatialized"
+        case .musical: return "Turn motion into music — evolving chords, layers & space"
         }
     }
 }
 
-// MARK: - Musical Scales & Pitch Mapping
+// MARK: - Musical Scales, Evolving Chords & Pitch Mapping
 
-enum MusicalScale: String, CaseIterable, Identifiable {
+enum MusicalScale: String, CaseIterable, Identifiable, Sendable {
     case chromatic = "Chromatic"
     case pentatonic = "Pentatonic"
     case major = "Major"
@@ -88,6 +114,86 @@ enum MusicalScale: String, CaseIterable, Identifiable {
             let cleaned = Set(customPitchClasses.map { (($0 % 12) + 12) % 12 })
             return cleaned.isEmpty ? [0] : cleaned.sorted()
         }
+    }
+}
+
+enum HarmonyMood: String, Equatable, Sendable {
+    case neutral
+    case brightMajor
+    case deepMinor
+}
+
+struct ChordVoicing: Equatable, Sendable {
+    let name: String
+    let rootSemitone: Int
+    let chordIntervals: [Int]
+    let scale: MusicalScale
+    let mood: HarmonyMood
+}
+
+/// Generates evolving, non-repetitive cinematic chord progressions across keys & moods.
+enum HarmonicProgressionEngine {
+    private static let neutralSteps: [(offset: Int, suffix: String, intervals: [Int], scale: MusicalScale)] = [
+        (0, "maj9", [0, 4, 7, 11, 14], .lydian),
+        (9, "m9", [0, 3, 7, 10, 14], .minor),
+        (5, "maj7", [0, 4, 7, 11, 16], .major),
+        (2, "m9", [0, 3, 7, 10, 14], .dorian),
+        (7, "sus4", [0, 5, 7, 10, 14], .pentatonic),
+        (4, "m7", [0, 3, 7, 10, 12], .minor)
+    ]
+
+    private static let brightSteps: [(offset: Int, suffix: String, intervals: [Int], scale: MusicalScale)] = [
+        (0, "maj9", [0, 4, 7, 11, 14], .major),
+        (7, "6/9", [0, 4, 7, 9, 14], .pentatonic),
+        (5, "maj7#11", [0, 4, 7, 11, 18], .lydian),
+        (4, "m7", [0, 3, 7, 10, 14], .major)
+    ]
+
+    private static let minorSteps: [(offset: Int, suffix: String, intervals: [Int], scale: MusicalScale)] = [
+        (9, "m9", [0, 3, 7, 10, 14], .minor),
+        (5, "maj7", [0, 4, 7, 11, 14], .minor),
+        (2, "m11", [0, 3, 7, 10, 17], .dorian),
+        (4, "m7", [0, 3, 7, 10, 12], .minor)
+    ]
+
+    static func currentChord(
+        at timestamp: TimeInterval,
+        autoEvolve: Bool,
+        mood: HarmonyMood,
+        baseRoot: Int,
+        lockedScale: MusicalScale
+    ) -> ChordVoicing {
+        let bank: [(offset: Int, suffix: String, intervals: [Int], scale: MusicalScale)]
+        switch mood {
+        case .brightMajor: bank = brightSteps
+        case .deepMinor: bank = minorSteps
+        case .neutral: bank = neutralSteps
+        }
+
+        let stepSeconds: TimeInterval = 7.5
+        let cycleIndex = autoEvolve ? max(0, Int(floor(timestamp / stepSeconds))) : 0
+        // Subtle key drift after every full cycle in neutral mode so it never traps in 1 key forever
+        let keyDrift = (autoEvolve && mood == .neutral) ? ((cycleIndex / bank.count) * 5) % 12 : 0
+        let step = bank[cycleIndex % bank.count]
+        let absRoot = ((baseRoot + step.offset + keyDrift) % 12 + 12) % 12
+        let rootName = MusicalPitchMapper.rootNoteNames[absRoot]
+        let chosenScale = autoEvolve ? step.scale : lockedScale
+
+        return ChordVoicing(
+            name: "\(rootName)\(step.suffix)",
+            rootSemitone: absRoot,
+            chordIntervals: step.intervals,
+            scale: chosenScale,
+            mood: mood
+        )
+    }
+
+    /// Returns a clean harmonic chord tone frequency (degreeIndex 0=root, 1=3rd, 2=5th, 3=7th, 4=9th).
+    static func chordFrequency(chord: ChordVoicing, degreeIndex: Int, octave: Int) -> Float {
+        let count = max(1, chord.chordIntervals.count)
+        let interval = chord.chordIntervals[((degreeIndex % count) + count) % count]
+        let midi = Float((octave + 1) * 12 + chord.rootSemitone + interval)
+        return MusicalPitchMapper.midiToFrequency(midi)
     }
 }
 
@@ -124,7 +230,7 @@ enum MusicalPitchMapper {
         let safeHz = max(24.0, min(4200.0, rawHz))
         let rawMIDI = frequencyToMIDI(safeHz)
         let q = max(0, min(1, quantizeAmount))
-        if q <= 0.001 || scale == .chromatic && q < 0.5 {
+        if q <= 0.001 || (scale == .chromatic && q < 0.5) {
             return safeHz
         }
 
@@ -187,7 +293,7 @@ enum MusicalPitchMapper {
 
 // MARK: - 10 Synth Engines
 
-enum SynthEngineType: String, CaseIterable, Identifiable {
+enum SynthEngineType: String, CaseIterable, Identifiable, Sendable {
     case analogSynth = "Analog Synth"
     case fmSynth = "FM Synth"
     case wavetable = "Wavetable"
@@ -234,7 +340,7 @@ enum SynthEngineType: String, CaseIterable, Identifiable {
 
 // MARK: - 10 Real-Time Audio Effects
 
-enum AudioEffectID: String, CaseIterable, Identifiable {
+enum AudioEffectID: String, CaseIterable, Identifiable, Sendable {
     case reverb = "Reverb"
     case delay = "Delay"
     case chorus = "Chorus"
@@ -249,7 +355,7 @@ enum AudioEffectID: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct AudioEffectSlot: Equatable {
+struct AudioEffectSlot: Equatable, Sendable {
     var enabled: Bool
     var amount: Float
     var motionMod: Float
@@ -262,17 +368,17 @@ struct AudioEffectSlot: Equatable {
 }
 
 /// Fixed-layout value type (zero heap allocations) so it can cross the audio lock safely.
-struct AudioEffectsRack: Equatable {
-    var reverb = AudioEffectSlot(enabled: true, amount: 0.42, motionMod: 0.45)
-    var delay = AudioEffectSlot(enabled: true, amount: 0.30, motionMod: 0.40)
-    var chorus = AudioEffectSlot(enabled: true, amount: 0.28, motionMod: 0.35)
+struct AudioEffectsRack: Equatable, Sendable {
+    var reverb = AudioEffectSlot(enabled: true, amount: 0.52, motionMod: 0.45)
+    var delay = AudioEffectSlot(enabled: true, amount: 0.36, motionMod: 0.40)
+    var chorus = AudioEffectSlot(enabled: true, amount: 0.34, motionMod: 0.35)
     var flanger = AudioEffectSlot(enabled: false, amount: 0.25, motionMod: 0.50)
     var phaser = AudioEffectSlot(enabled: false, amount: 0.32, motionMod: 0.55)
     var distortion = AudioEffectSlot(enabled: false, amount: 0.22, motionMod: 0.60)
     var bitcrush = AudioEffectSlot(enabled: false, amount: 0.20, motionMod: 0.50)
     var tapeSaturation = AudioEffectSlot(enabled: true, amount: 0.30, motionMod: 0.35)
-    var autoPan = AudioEffectSlot(enabled: true, amount: 0.26, motionMod: 0.65)
-    var spatialAudio = AudioEffectSlot(enabled: true, amount: 0.80, motionMod: 0.50)
+    var autoPan = AudioEffectSlot(enabled: true, amount: 0.28, motionMod: 0.65)
+    var spatialAudio = AudioEffectSlot(enabled: true, amount: 0.85, motionMod: 0.50)
 
     static let musicalDefault = AudioEffectsRack()
 
@@ -310,7 +416,7 @@ struct AudioEffectsRack: Equatable {
 
 // MARK: - Multi-Layer & Environmental Orchestra Models
 
-enum SpatialZone: String, CaseIterable, Identifiable {
+enum SpatialZone: String, CaseIterable, Identifiable, Sendable {
     case left = "Left Room"
     case center = "Center"
     case right = "Right Room"
@@ -340,7 +446,7 @@ enum SpatialZone: String, CaseIterable, Identifiable {
     }
 }
 
-struct SoundscapeLayerConfig: Identifiable, Equatable {
+struct SoundscapeLayerConfig: Identifiable, Equatable, Sendable {
     let id: Int
     var name: String
     var zone: SpatialZone
@@ -350,15 +456,15 @@ struct SoundscapeLayerConfig: Identifiable, Equatable {
     var octaveOffset: Int
 
     static let defaultLayers: [SoundscapeLayerConfig] = [
-        SoundscapeLayerConfig(id: 0, name: "Deep Evolving Pads", zone: .left, engine: .ambientPad, enabled: true, volume: 0.72, octaveOffset: -1),
-        SoundscapeLayerConfig(id: 1, name: "Sparkling Textures", zone: .right, engine: .granularSynth, enabled: true, volume: 0.65, octaveOffset: 1),
-        SoundscapeLayerConfig(id: 2, name: "Physical Strings", zone: .center, engine: .physicalModeling, enabled: true, volume: 0.76, octaveOffset: 0),
-        SoundscapeLayerConfig(id: 3, name: "Bass Drones", zone: .near, engine: .drone, enabled: true, volume: 0.68, octaveOffset: -2),
-        SoundscapeLayerConfig(id: 4, name: "Percussive Particles", zone: .far, engine: .bell, enabled: true, volume: 0.62, octaveOffset: 1)
+        SoundscapeLayerConfig(id: 0, name: "Deep Evolving Pads", zone: .left, engine: .ambientPad, enabled: true, volume: 0.75, octaveOffset: -1),
+        SoundscapeLayerConfig(id: 1, name: "Sparkling Textures", zone: .right, engine: .granularSynth, enabled: true, volume: 0.68, octaveOffset: 1),
+        SoundscapeLayerConfig(id: 2, name: "Physical Strings", zone: .center, engine: .physicalModeling, enabled: true, volume: 0.78, octaveOffset: 0),
+        SoundscapeLayerConfig(id: 3, name: "Bass Drones", zone: .near, engine: .drone, enabled: true, volume: 0.70, octaveOffset: -2),
+        SoundscapeLayerConfig(id: 4, name: "Percussive Particles", zone: .far, engine: .bell, enabled: true, volume: 0.65, octaveOffset: 1)
     ]
 }
 
-enum OrchestraRole: String, CaseIterable, Identifiable {
+enum OrchestraRole: String, CaseIterable, Identifiable, Sendable {
     case wall = "Wall"
     case chair = "Chair"
     case person = "Person"
@@ -390,6 +496,28 @@ enum OrchestraRole: String, CaseIterable, Identifiable {
         }
     }
 
+    var chordDegreeIndex: Int {
+        switch self {
+        case .floor: return 0
+        case .chair: return 2
+        case .wall: return 1
+        case .object: return 3
+        case .person: return 4
+        case .desk: return 2
+        }
+    }
+
+    var chordOctave: Int {
+        switch self {
+        case .floor: return 2
+        case .chair: return 2
+        case .wall: return 3
+        case .object: return 4
+        case .person: return 4
+        case .desk: return 5
+        }
+    }
+
     var baseFrequencyHz: Float {
         switch self {
         case .wall: return 196.00      // G3
@@ -402,7 +530,7 @@ enum OrchestraRole: String, CaseIterable, Identifiable {
     }
 }
 
-struct OrchestraVoiceTelemetry: Identifiable, Equatable {
+struct OrchestraVoiceTelemetry: Identifiable, Equatable, Sendable {
     let id: String
     let role: OrchestraRole
     let label: String
@@ -415,31 +543,32 @@ struct OrchestraVoiceTelemetry: Identifiable, Equatable {
 
 // MARK: - Telemetry & Analysis Snapshots
 
-struct TrackedHandState: Equatable {
+struct TrackedHandState: Equatable, Sendable {
     var detected: Bool = false
     var screenPosition: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
-    var distanceMeters: Float = 0.65
+    var distanceMeters: Float = 0.25
     var heightNormalized: Float = 0.5
     var velocity: Float = 0
     var acceleration: Float = 0
     var pinchOpenness: Float = 0.5
 }
 
-struct HandTrackingSnapshot: Equatable {
+struct HandTrackingSnapshot: Equatable, Sendable {
     var primaryHand = TrackedHandState()
     var secondaryHand = TrackedHandState()
     var handCount: Int = 0
     var usedDepthFallback: Bool = false
 }
 
-struct ZoneMotionMetrics: Equatable {
+struct ZoneMotionMetrics: Equatable, Sendable {
     var energy: Float = 0
     var proximityMeters: Float = 1.8
     var velocity: Float = 0
+    var verticalCenter: Float = 0.5
     var centroid: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
 }
 
-struct MotionAnalysisSnapshot: Equatable {
+struct MotionAnalysisSnapshot: Equatable, Sendable {
     static let gridWidth = 32
     static let gridHeight = 24
 

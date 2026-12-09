@@ -55,15 +55,18 @@ jobs:
           "
 
       - name: Archive LumaScan
+        shell: bash
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -o pipefail
           MARKETING_VER="${{ github.event.inputs.marketing_version }}"
           MARKETING_VER="${MARKETING_VER:-1.0.0}"
           BUNDLE_ID="${{ github.event.inputs.bundle_id }}"
           BUNDLE_ID="${BUNDLE_ID:-com.timspinops.lumascan}"
           BUILD_NUM="${{ github.run_number }}"
 
+          set +e
           xcodebuild archive \
             -project LumaScan.xcodeproj \
             -scheme LumaScan \
@@ -76,7 +79,13 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             MARKETING_VERSION="$MARKETING_VER" \
-            CURRENT_PROJECT_VERSION="$BUILD_NUM"
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" 2>&1 | tee /tmp/archive.log
+          STATUS=${PIPESTATUS[0]}
+          if [ $STATUS -ne 0 ]; then
+            echo "=== COMPILER / TEST ERRORS ==="
+            grep -E "(^|[[:space:]]).*:[[:space:]]*error:|fatal error:|ARCHIVE FAILED|BUILD FAILED" /tmp/archive.log | tail -n 80 || true
+          fi
+          exit $STATUS
 
       - name: Cloud Sign & Upload to TestFlight
         env:

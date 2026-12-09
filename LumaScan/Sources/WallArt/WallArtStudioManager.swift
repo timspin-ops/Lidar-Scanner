@@ -131,11 +131,12 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
     nonisolated private let gridHeight = 36
 
     override init() {
-        self.groups = groupStore.loadGroups()
-        if let firstNonEmpty = self.groups.firstIndex(where: { !$0.photos.isEmpty }) {
+        super.init()
+        let loaded = groupStore.loadGroups()
+        self.groups = loaded
+        if let firstNonEmpty = loaded.firstIndex(where: { !$0.photos.isEmpty }) {
             self.activeGroupIndex = firstNonEmpty
         }
-        super.init()
         arSession.delegate = self
     }
 

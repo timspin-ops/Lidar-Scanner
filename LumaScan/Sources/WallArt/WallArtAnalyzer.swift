@@ -469,7 +469,8 @@ enum WallArtAnalyzer {
             let nA = simd_normalize(a.worldNormal)
             let nB = simd_normalize(b.worldNormal)
             guard abs(simd_dot(nA, nB)) > 0.85 else { continue }
-            let avgN = simd_normalize(nA + nB)
+            let alignedNB = simd_dot(nA, nB) >= 0 ? nB : -nB
+            let avgN = simd_normalize(nA + alignedNB)
             let planeOffset = abs(simd_dot(b.worldCenter - a.worldCenter, avgN))
             guard planeOffset < 0.18 else { continue }
 
@@ -486,14 +487,25 @@ enum WallArtAnalyzer {
             let bLeftY = 0.5 * (b.screenCorners[0].y + b.screenCorners[3].y)
             guard bLeftX > aRightX + 0.015 else { continue }
 
-            // Horizontal in-plane distance between centers minus half-widths
-            let worldUp = SIMD3<Float>(0, 1, 0)
-            var horizAxis = simd_cross(worldUp, avgN)
-            if simd_length_squared(horizAxis) < 1e-6 {
-                horizAxis = SIMD3<Float>(1, 0, 0)
-            } else {
-                horizAxis = simd_normalize(horizAxis)
+            // Horizontal in-plane distance between centers minus half-widths.
+            // Derive the wall's horizontal axis from the artworks' own top/bottom edges
+            // (falls back to worldUp × avgN if worldCorners are absent).
+            var horizAxis = SIMD3<Float>.zero
+            if a.worldCorners.count == 4 {
+                horizAxis += (a.worldCorners[1] - a.worldCorners[0]) + (a.worldCorners[2] - a.worldCorners[3])
             }
+            if b.worldCorners.count == 4 {
+                horizAxis += (b.worldCorners[1] - b.worldCorners[0]) + (b.worldCorners[2] - b.worldCorners[3])
+            }
+            horizAxis -= avgN * simd_dot(horizAxis, avgN)
+            if simd_length_squared(horizAxis) < 1e-6 {
+                let worldUp = SIMD3<Float>(0, 1, 0)
+                horizAxis = simd_cross(worldUp, avgN)
+                if simd_length_squared(horizAxis) < 1e-6 {
+                    horizAxis = SIMD3<Float>(1, 0, 0)
+                }
+            }
+            horizAxis = simd_normalize(horizAxis)
             let centerHorizDist = abs(simd_dot(b.worldCenter - a.worldCenter, horizAxis))
             let gapM = centerHorizDist - (a.displayWidthMeters + b.displayWidthMeters) * 0.5
             guard gapM >= 0.02 && gapM <= 1.50 else { continue }

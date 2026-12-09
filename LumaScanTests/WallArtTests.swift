@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 import simd
 @testable import LumaScan
@@ -242,5 +243,190 @@ final class WallArtTests: XCTestCase {
         ]
         XCTAssertTrue(WallArtAnalyzer.pointInQuad(SIMD2<Float>(0.4, 0.45), quad: quad))
         XCTAssertFalse(WallArtAnalyzer.pointInQuad(SIMD2<Float>(0.85, 0.45), quad: quad))
+    }
+
+    func testRejectsClutterSmallerThanFourByFourInchesInAutoMode() {
+        let w = 48
+        let h = 36
+        let wallDepth: Float = 1.60
+        let depths = [Float](repeating: wallDepth, count: w * h)
+
+        // Small wall outlet / switch plate (~2.5 in x 3.0 in -> 0.0635m x 0.0762m)
+        let smallW: Float = 0.0635
+        let smallH: Float = 0.0762
+        let smallRect = VisionRectInput(
+            topLeft: projectCameraPointToPortraitNorm(SIMD3<Float>(-smallH * 0.5, -smallW * 0.5, -wallDepth)),
+            topRight: projectCameraPointToPortraitNorm(SIMD3<Float>(-smallH * 0.5, smallW * 0.5, -wallDepth)),
+            bottomRight: projectCameraPointToPortraitNorm(SIMD3<Float>(smallH * 0.5, smallW * 0.5, -wallDepth)),
+            bottomLeft: projectCameraPointToPortraitNorm(SIMD3<Float>(smallH * 0.5, -smallW * 0.5, -wallDepth)),
+            confidence: 0.92
+        )
+
+        let autoDetected = WallArtAnalyzer.measureVisionRectangles(
+            rects: [smallRect],
+            depths: depths,
+            width: w,
+            height: h,
+            planes: [],
+            timestamp: 1.0
+        )
+        XCTAssertTrue(autoDetected.isEmpty, "Auto mode must filter clutter smaller than 4x4 inches")
+
+        let countedDetected = WallArtAnalyzer.measureVisionRectangles(
+            rects: [smallRect],
+            depths: depths,
+            width: w,
+            height: h,
+            planes: [],
+            timestamp: 1.0,
+            minDimensionMeters: 0.06
+        )
+        XCTAssertEqual(countedDetected.count, 1, "Explicit count mode may allow sub-4in items if selected among top N")
+    }
+
+    func testMaxAutoCountSelectsLargestArtworksAndDropsClutter() {
+        func fakeArt(xScreen: Float, width: Float, height: Float) -> DetectedArtwork {
+            DetectedArtwork(
+                id: UUID(),
+                indexLabel: "ART",
+                worldCenter: SIMD3<Float>(xScreen - 0.5, 0, -1.6),
+                worldNormal: SIMD3<Float>(0, 0, 1),
+                worldCorners: [],
+                screenCorners: [
+                    SIMD2<Float>(xScreen - 0.05, 0.3),
+                    SIMD2<Float>(xScreen + 0.05, 0.3),
+                    SIMD2<Float>(xScreen + 0.05, 0.5),
+                    SIMD2<Float>(xScreen - 0.05, 0.5)
+                ],
+                widthMeters: width,
+                heightMeters: height,
+                areaSqMeters: width * height,
+                distanceMeters: 1.6,
+                confidence: 0.9,
+                lastSeenTimestamp: 1.0
+            )
+        }
+
+        let candidates = [
+            fakeArt(xScreen: 0.1, width: 0.10, height: 0.10), // small clutter
+            fakeArt(xScreen: 0.3, width: 0.30, height: 0.40), // large 1
+            fakeArt(xScreen: 0.5, width: 0.50, height: 0.60), // large 2
+            fakeArt(xScreen: 0.7, width: 0.12, height: 0.12), // small clutter
+            fakeArt(xScreen: 0.9, width: 0.40, height: 0.50)  // large 3
+        ]
+
+        let filtered = WallArtAnalyzer.reconcileDetections(
+            existing: [],
+            incoming: candidates,
+            timestamp: 2.0,
+            maxAutoCount: 3
+        )
+
+        XCTAssertEqual(filtered.count, 3)
+        let areas = filtered.map(\.areaSqMeters).sorted()
+        XCTAssertEqual(areas[0], 0.12, accuracy: 0.001)
+        XCTAssertEqual(areas[1], 0.20, accuracy: 0.001)
+        XCTAssertEqual(areas[2], 0.30, accuracy: 0.001)
+    }
+
+    func testDismissedCentersAndNeighborGapCalculation() {
+        let w = 48
+        let h = 36
+        let wallDepth: Float = 1.60
+        let depths = [Float](repeating: wallDepth, count: w * h)
+
+        let leftRect = VisionRectInput(
+            topLeft: projectCameraPointToPortraitNorm(SIMD3<Float>(-0.10, -0.35, -wallDepth)),
+            topRight: projectCameraPointToPortraitNorm(SIMD3<Float>(-0.10, -0.15, -wallDepth)),
+            bottomRight: projectCameraPointToPortraitNorm(SIMD3<Float>(0.10, -0.15, -wallDepth)),
+            bottomLeft: projectCameraPointToPortraitNorm(SIMD3<Float>(0.10, -0.35, -wallDepth)),
+            confidence: 0.95
+        )
+        let rightRect = VisionRectInput(
+            topLeft: projectCameraPointToPortraitNorm(SIMD3<Float>(-0.10, 0.15, -wallDepth)),
+            topRight: projectCameraPointToPortraitNorm(SIMD3<Float>(-0.10, 0.35, -wallDepth)),
+            bottomRight: projectCameraPointToPortraitNorm(SIMD3<Float>(0.10, 0.35, -wallDepth)),
+            bottomLeft: projectCameraPointToPortraitNorm(SIMD3<Float>(0.10, 0.15, -wallDepth)),
+            confidence: 0.95
+        )
+
+        let detected = WallArtAnalyzer.measureVisionRectangles(
+            rects: [leftRect, rightRect],
+            depths: depths,
+            width: w,
+            height: h,
+            planes: [],
+            timestamp: 1.0
+        )
+        XCTAssertEqual(detected.count, 2)
+
+        // Adjacent 20cm wide frames centered at -0.25m and +0.25m => edge-to-edge gap ~0.30m
+        let gaps = WallArtAnalyzer.computeNeighborGaps(artworks: detected)
+        XCTAssertEqual(gaps.count, 1)
+        XCTAssertEqual(gaps[0].gapMeters, 0.30, accuracy: 0.03)
+
+        // Dismissing left frame prevents it from reappearing
+        let afterDismiss = WallArtAnalyzer.measureVisionRectangles(
+            rects: [leftRect, rightRect],
+            depths: depths,
+            width: w,
+            height: h,
+            planes: [],
+            timestamp: 2.0,
+            dismissedCenters: [detected[0].worldCenter]
+        )
+        XCTAssertEqual(afterDismiss.count, 1)
+    }
+
+    func testWallArtGroupStorePersistsThreeNamedGroupsAndPhotos() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumaScanGroupTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = WallArtGroupStore(baseDirectory: tempDir)
+        let initial = store.loadGroups()
+        XCTAssertEqual(initial.count, 3)
+        XCTAssertTrue(initial.allSatisfy { $0.isEmpty })
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64))
+        let img1 = renderer.image { ctx in
+            UIColor.red.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let img2 = renderer.image { ctx in
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let img3 = renderer.image { ctx in
+            UIColor.green.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+
+        let updatedGroups = [
+            ArtPhotoGroup(index: 0, name: "Family", photos: [TrayPhoto(id: UUID(), image: img1), TrayPhoto(id: UUID(), image: img2)]),
+            ArtPhotoGroup(index: 1, name: "Pets", photos: [TrayPhoto(id: UUID(), image: img3)]),
+            ArtPhotoGroup(index: 2, name: "Abstract", photos: [])
+        ]
+        store.saveGroups(updatedGroups)
+
+        let reloaded = WallArtGroupStore(baseDirectory: tempDir).loadGroups()
+        XCTAssertEqual(reloaded.count, 3)
+        XCTAssertEqual(reloaded[0].name, "Family")
+        XCTAssertEqual(reloaded[0].photos.count, 2)
+        XCTAssertEqual(reloaded[1].name, "Pets")
+        XCTAssertEqual(reloaded[1].photos.count, 1)
+        XCTAssertEqual(reloaded[2].name, "Abstract")
+        XCTAssertTrue(reloaded[2].isEmpty)
+
+        // Verify orphan cleanup removes removed image files
+        let shrunkGroups = [
+            ArtPhotoGroup(index: 0, name: "Family", photos: [reloaded[0].photos[0]]),
+            ArtPhotoGroup(index: 1, name: "Pets", photos: []),
+            ArtPhotoGroup(index: 2, name: "Abstract", photos: [])
+        ]
+        store.saveGroups(shrunkGroups)
+        let jpgFiles = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension.lowercased() == "jpg" }
+        XCTAssertEqual(jpgFiles.count, 1)
     }
 }

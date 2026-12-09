@@ -10,7 +10,7 @@ struct LumaScanApp: App {
             RootView()
                 .environmentObject(store)
                 .environmentObject(preferences)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(.light)
         }
     }
 }

@@ -17,7 +17,8 @@ struct ScanLibraryView: View {
     @State private var renameTarget: ScanMetadata?
     @State private var renameText = ""
     @State private var showNoLiDARAlert = false
-    @State private var dashboardExpanded = true
+    @State private var showMoreToolsSheet = false
+    @State private var showSettingsSheet = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -26,19 +27,22 @@ struct ScanLibraryView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Color.black.ignoresSafeArea()
+            GalleryTheme.canvas.ignoresSafeArea()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    telemetryHeader
-                    scanDashboardCard
-                    specializedToolsMenu
+                    galleryHeader
 
-                    galleryHeaderRow
+                    if !LiDARScanManager.isLiDARAvailable {
+                        lidarNoticeBanner
+                    }
 
-                    if store.scans.isEmpty {
-                        emptyGalleryCard
-                    } else {
+                    wallArtHeroCard
+                    blueprintHeroCard
+                    moreToolsRow
+
+                    if !store.scans.isEmpty {
+                        savedScansHeader
                         LazyVGrid(columns: columns, spacing: 12) {
                             ForEach(store.scans) { scan in
                                 ScanCardView(
@@ -71,49 +75,23 @@ struct ScanLibraryView: View {
                         }
                     }
 
-                    Spacer(minLength: 108)
+                    Spacer(minLength: isSelecting ? 84 : 28)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                .padding(.horizontal, 18)
+                .padding(.top, 12)
             }
 
             if isSelecting {
                 selectionActionBar
                     .padding(.bottom, 16)
-            } else {
-                bottomQuickLaunchDock
-                    .padding(.bottom, 16)
             }
         }
-        .navigationTitle("LumaScan")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if isSelecting {
-                    HStack(spacing: 12) {
-                        Button(selectedIDs.count == store.scans.count ? "Clear" : "Select All") {
-                            if selectedIDs.count == store.scans.count {
-                                selectedIDs.removeAll()
-                            } else {
-                                selectedIDs = Set(store.scans.map(\.id))
-                            }
-                        }
-                        .font(.subheadline.weight(.medium))
-
-                        Button("Done") {
-                            isSelecting = false
-                            selectedIDs.removeAll()
-                        }
-                        .font(.subheadline.weight(.bold))
-                    }
-                } else if !store.scans.isEmpty {
-                    Button("Select") {
-                        selectedIDs.removeAll()
-                        isSelecting = true
-                    }
-                    .font(.subheadline.weight(.semibold))
-                }
-            }
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showMoreToolsSheet) {
+            moreToolsSheet
+        }
+        .sheet(isPresented: $showSettingsSheet) {
+            settingsSheet
         }
         .confirmationDialog(
             "Delete \(selectedIDs.count) Selected Scan\(selectedIDs.count == 1 ? "" : "s")?",
@@ -157,405 +135,291 @@ struct ScanLibraryView: View {
         .alert("LiDAR Scanner Required", isPresented: $showNoLiDARAlert) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Live 3D LiDAR capture requires an iPhone Pro or iPad Pro with a LiDAR Scanner.")
+            Text("Live 3D LiDAR capture requires an iPhone Pro with a LiDAR Scanner.")
         }
     }
 
-    // MARK: - Telemetry Header & Home Scan Dashboard
+    // MARK: - Editorial Header
 
-    private var telemetryHeader: some View {
-        let totalTris = store.scans.reduce(0) { $0 + $1.triangleCount }
-        let lidarOK = LiDARScanManager.isLiDARAvailable
-
-        return HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(lidarOK ? Color.green : Color.orange)
-                    .frame(width: 7, height: 7)
-                Text(lidarOK ? "LIDAR ONLINE" : "VIEWER ONLY")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white)
+    private var galleryHeader: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Wallwright")
+                    .font(GalleryTheme.title(32, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.ink)
+                Text("True-scale wall art & room measure")
+                    .font(GalleryTheme.body(14, weight: .regular))
+                    .foregroundStyle(GalleryTheme.inkSecondary)
             }
+
             Spacer()
-            Text("\(store.scans.count) MODELS · \(totalTris / 1000)k TRIS · \(store.formattedStorageUsage)")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.55))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Color(red: 0.075, green: 0.075, blue: 0.085))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.white.opacity(0.10), lineWidth: 0.5)
-        )
-    }
 
-    private var scanDashboardCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    dashboardExpanded.toggle()
-                }
-            } label: {
-                HStack {
-                    Label("CAPTURE STUDIO", systemImage: "slider.horizontal.3")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
-                    Spacer()
-                    Text("\(Int((preferences.voxelSize(for: preferences.defaultMode) * 1000).rounded()))mm · \(preferences.texturePreset.rawValue)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(Color(red: 0.96, green: 0.72, blue: 0.18))
-                    Image(systemName: dashboardExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.55))
-                }
-            }
-
-            // Mode selector strip (Object · Room · Night)
             HStack(spacing: 8) {
-                ForEach(ScanMode.allCases) { m in
-                    let active = preferences.defaultMode == m
+                if isSelecting {
+                    Button(selectedIDs.count == store.scans.count ? "Clear" : "All") {
+                        if selectedIDs.count == store.scans.count {
+                            selectedIDs.removeAll()
+                        } else {
+                            selectedIDs = Set(store.scans.map(\.id))
+                        }
+                    }
+                    .font(GalleryTheme.body(13, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.accent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(GalleryTheme.surface)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(GalleryTheme.hairline, lineWidth: 1))
+
+                    Button("Done") {
+                        isSelecting = false
+                        selectedIDs.removeAll()
+                    }
+                    .font(GalleryTheme.body(13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(GalleryTheme.ink)
+                    .clipShape(Capsule())
+                } else {
+                    if !store.scans.isEmpty {
+                        Button("Select") {
+                            selectedIDs.removeAll()
+                            isSelecting = true
+                        }
+                        .font(GalleryTheme.body(13, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(GalleryTheme.surface)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(GalleryTheme.hairline, lineWidth: 1))
+                    }
+
                     Button {
-                        preferences.defaultMode = m
+                        showSettingsSheet = true
                     } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 5) {
-                                Image(systemName: iconForMode(m))
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(m.shortLabel)
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            }
-                            Text(subtitleForMode(m))
-                                .font(.system(size: 9, design: .monospaced))
-                                .opacity(0.75)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .foregroundStyle(active ? .black : .white)
-                        .background(active ? Color.white : Color(red: 0.11, green: 0.11, blue: 0.13))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        Image(systemName: "slider.horizontal.3")
+                            .font(GalleryTheme.body(14, weight: .semibold))
+                            .foregroundStyle(GalleryTheme.ink)
+                            .frame(width: 36, height: 36)
+                            .background(GalleryTheme.surface)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(GalleryTheme.hairline, lineWidth: 1))
                     }
+                    .accessibilityLabel("Settings and Guide")
                 }
-            }
-
-            if preferences.defaultMode == .object {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("OBJECT ENGINE")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.6))
-                        Spacer()
-                        Picker("Object Engine", selection: $preferences.objectEngine) {
-                            ForEach(ObjectCaptureEngine.allCases) { engine in
-                                Text(engine.rawValue).tag(engine)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 215)
-                    }
-                    Text(preferences.objectEngine == .studioPhotogrammetry
-                         ? "Auto-detects object box & removes room background (Apple Studio 3D)"
-                         : "Instant center-focused LiDAR for faces, hands & quick scans")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.5))
-                }
-            }
-
-            if dashboardExpanded {
-                VStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text("MESH DETAIL")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.6))
-                            Spacer()
-                            Text("Up to \(preferences.detailPreset.targetMaxTriangles / 1000)k tris")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
-                        Picker("Mesh Detail", selection: $preferences.detailPreset) {
-                            ForEach(DetailPreset.allCases) { preset in
-                                Text(preset.rawValue).tag(preset)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    }
-
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("UV PHOTO SKIN")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.6))
-                            Picker("UV Skin", selection: $preferences.texturePreset) {
-                                ForEach(TextureQualityPreset.allCases) { tp in
-                                    Text(tp.rawValue).tag(tp)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                        }
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("LIVE OVERLAY")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.6))
-                            Picker("Overlay", selection: $preferences.defaultOverlay) {
-                                Text("Quality").tag(LiveOverlayMode.qualityMap)
-                                Text("Blueprint").tag(LiveOverlayMode.unscannedMask)
-                                Text("Mesh").tag(LiveOverlayMode.wireframe)
-                            }
-                            .pickerStyle(.segmented)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("LIDAR RANGE")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.6))
-                            Spacer()
-                            Text(String(format: "%.1f m", preferences.maxRangeMeters))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(Color(red: 0.96, green: 0.72, blue: 0.18))
-                        }
-                        Slider(value: $preferences.maxRangeMeters, in: 1.2...5.0, step: 0.2)
-                            .tint(.white)
-                    }
-
-                    Toggle(isOn: $preferences.hapticsEnabled) {
-                        Text("Guidance & Keyframe Haptics")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.85))
-                    }
-                    .tint(Color(red: 0.96, green: 0.72, blue: 0.18))
-                }
-            }
-
-            Button {
-                launch(mode: preferences.defaultMode)
-            } label: {
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(preferences.defaultMode == .night ? Color.green : Color(red: 0.96, green: 0.72, blue: 0.18))
-                        .frame(width: 9, height: 9)
-                    Text("Launch \(preferences.defaultMode.displayName)")
-                        .font(.system(size: 15, weight: .bold))
-                }
-                .foregroundStyle(.black)
-                .frame(maxWidth: .infinity)
-                .frame(height: 46)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 11))
-            }
-        }
-        .padding(14)
-        .background(Color(red: 0.075, green: 0.075, blue: 0.085))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.white.opacity(0.11), lineWidth: 0.5)
-        )
-    }
-
-    private var specializedToolsMenu: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("SPATIAL TOOLS")
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .tracking(1.0)
-                .foregroundStyle(.white.opacity(0.65))
-                .padding(.top, 2)
-
-            wallArtStudioBannerCard
-            liveMeasureBannerCard
-        }
-    }
-
-    private var wallArtStudioBannerCard: some View {
-        Button {
-            onOpenWallArt()
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(red: 1.0, green: 0.72, blue: 0.18).opacity(0.32), Color.orange.opacity(0.24)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 46, height: 46)
-                    Image(systemName: "photo.artframe")
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.22))
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text("WALL ART STUDIO")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white)
-                        Text("ART AR")
-                            .font(.system(size: 8, weight: .black, design: .monospaced))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color(red: 1.0, green: 0.78, blue: 0.22))
-                            .clipShape(Capsule())
-                    }
-                    Text("Measure Paintings · Swap Art from Photos · Inches & cm")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.65))
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.22))
-            }
-            .padding(12)
-            .background(Color(red: 0.09, green: 0.075, blue: 0.045))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color(red: 1.0, green: 0.78, blue: 0.22).opacity(0.38), lineWidth: 0.8)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var liveMeasureBannerCard: some View {
-        Button {
-            onOpenLiveMeasure()
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.mint.opacity(0.28), Color.cyan.opacity(0.26)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 46, height: 46)
-                    Image(systemName: "ruler.fill")
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(.mint)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text("LIVE BLUEPRINT MEASURE")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white)
-                        Text("CAD")
-                            .font(.system(size: 8, weight: .black, design: .monospaced))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.mint)
-                            .clipShape(Capsule())
-                    }
-                    Text("Doorways · Stairs · Protractor Angles · Night 3D Blueprint")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.65))
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.mint)
-            }
-            .padding(12)
-            .background(Color(red: 0.045, green: 0.08, blue: 0.095))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.mint.opacity(0.35), lineWidth: 0.8)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var galleryHeaderRow: some View {
-        HStack {
-            Text("SAVED MODELS")
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .tracking(1.0)
-                .foregroundStyle(.white.opacity(0.65))
-            Spacer()
-            if !store.scans.isEmpty && !isSelecting {
-                Button("Delete All") {
-                    showDeleteAllConfirm = true
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.red.opacity(0.9))
             }
         }
         .padding(.top, 4)
     }
 
-    private var emptyGalleryCard: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "cube.transparent")
-                .font(.system(size: 30, weight: .light))
-                .foregroundStyle(.white.opacity(0.45))
-            Text("No saved models yet")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.85))
-            Text("Configure detail & range above, then tap Launch to scan an object, full room, or dark space.")
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.5))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 18)
+    private var lidarNoticeBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "info.circle")
+                .font(GalleryTheme.body(15, weight: .semibold))
+                .foregroundStyle(GalleryTheme.accent)
+            Text("LiDAR sensor not detected on this device. Preview mode & saved models remain available.")
+                .font(GalleryTheme.body(12, weight: .medium))
+                .foregroundStyle(GalleryTheme.inkSecondary)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 32)
-        .background(Color(red: 0.06, green: 0.06, blue: 0.07))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08), lineWidth: 0.5))
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(GalleryTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(GalleryTheme.hairline, lineWidth: 1))
     }
 
-    // MARK: - Bottom Docks
+    // MARK: - Primary Hero 1: Wall Art Studio
 
-    private var bottomQuickLaunchDock: some View {
-        HStack(spacing: 12) {
-            Button {
-                launch(mode: preferences.defaultMode)
-            } label: {
-                HStack(spacing: 9) {
-                    Circle()
-                        .fill(Color(red: 0.96, green: 0.72, blue: 0.18))
-                        .frame(width: 9, height: 9)
-                    Text("Scan")
-                        .font(.system(size: 15, weight: .bold))
+    private var wallArtHeroCard: some View {
+        Button {
+            onOpenWallArt()
+        } label: {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("FEATURED STUDIO")
+                            .font(GalleryTheme.body(11, weight: .semibold))
+                            .tracking(1.1)
+                            .foregroundStyle(GalleryTheme.accent)
+
+                        Text("Wall Art Studio")
+                            .font(GalleryTheme.title(24, weight: .semibold))
+                            .foregroundStyle(GalleryTheme.ink)
+                    }
+
+                    Spacer()
+
+                    // Architectural hanging-frame motif
+                    HStack(alignment: .center, spacing: 5) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .stroke(GalleryTheme.hairline, lineWidth: 1.2)
+                            .frame(width: 18, height: 24)
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(GalleryTheme.accentSoft)
+                            .overlay(RoundedRectangle(cornerRadius: 2).stroke(GalleryTheme.accent, lineWidth: 1.4))
+                            .frame(width: 26, height: 34)
+                        RoundedRectangle(cornerRadius: 2)
+                            .stroke(GalleryTheme.hairline, lineWidth: 1.2)
+                            .frame(width: 18, height: 24)
+                    }
                 }
-                .foregroundStyle(.black)
-                .padding(.horizontal, 24)
-                .frame(height: 48)
-                .background(Color.white)
-                .clipShape(Capsule())
-            }
 
-            Button {
-                launch(mode: .night)
-            } label: {
-                Image(systemName: "moon.fill")
-                    .font(.system(size: 15, weight: .semibold))
+                Text("Measure paintings on your wall, drop pins anywhere, and drag up to 5 photos into place at real scale.")
+                    .font(GalleryTheme.body(14, weight: .regular))
+                    .foregroundStyle(GalleryTheme.inkSecondary)
+                    .multilineTextAlignment(.leading)
+
+                HStack {
+                    HStack(spacing: 12) {
+                        featurePill(icon: "ruler", text: "Auto Size")
+                        featurePill(icon: "hand.draw", text: "Drag & Swap")
+                        featurePill(icon: "mappin.and.ellipse", text: "Pin Wall")
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Text("Open Studio")
+                            .font(GalleryTheme.body(14, weight: .semibold))
+                        Image(systemName: "arrow.right")
+                            .font(GalleryTheme.body(12, weight: .bold))
+                    }
                     .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(Color(red: 0.10, green: 0.10, blue: 0.11))
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.5))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(GalleryTheme.accent)
+                    .clipShape(Capsule())
+                }
             }
-            .accessibilityLabel("Night Vision LiDAR")
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GalleryTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 18))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18)
+                    .stroke(GalleryTheme.hairline, lineWidth: 1)
+            )
+            .shadow(color: GalleryTheme.ink.opacity(0.05), radius: 12, y: 4)
         }
-        .shadow(color: .black.opacity(0.7), radius: 16, y: 6)
+        .buttonStyle(.plain)
+    }
+
+    private func featurePill(icon: String, text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(GalleryTheme.body(11, weight: .medium))
+            Text(text)
+                .font(GalleryTheme.body(11, weight: .medium))
+        }
+        .foregroundStyle(GalleryTheme.inkSecondary)
+    }
+
+    // MARK: - Primary Hero 2: Blueprint Measure
+
+    private var blueprintHeroCard: some View {
+        Button {
+            onOpenLiveMeasure()
+        } label: {
+            HStack(spacing: 14) {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(GalleryTheme.surfaceMuted)
+                    .frame(width: 52, height: 52)
+                    .overlay {
+                        Image(systemName: "viewfinder")
+                            .font(GalleryTheme.body(22, weight: .medium))
+                            .foregroundStyle(GalleryTheme.ink)
+                    }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Blueprint Measure")
+                        .font(GalleryTheme.title(20, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
+                    Text("Doorways, walls, polygon area & curved protractor angles.")
+                        .font(GalleryTheme.body(13, weight: .regular))
+                        .foregroundStyle(GalleryTheme.inkSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer(minLength: 4)
+
+                Text("Measure")
+                    .font(GalleryTheme.body(13, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.ink)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(GalleryTheme.surfaceMuted)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(GalleryTheme.hairline, lineWidth: 1))
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GalleryTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(GalleryTheme.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Secondary Compact Row: 3D Capture & Night Tools
+
+    private var moreToolsRow: some View {
+        Button {
+            showMoreToolsSheet = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "cube.transparent")
+                    .font(GalleryTheme.body(16, weight: .medium))
+                    .foregroundStyle(GalleryTheme.sage)
+                    .frame(width: 36, height: 36)
+                    .background(GalleryTheme.sage.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("More Studio Tools")
+                        .font(GalleryTheme.body(15, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
+                    Text("3D Object Capture, Room Scan & Night Vision")
+                        .font(GalleryTheme.body(12, weight: .regular))
+                        .foregroundStyle(GalleryTheme.inkSecondary)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(GalleryTheme.body(12, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.inkSecondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(GalleryTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(GalleryTheme.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Saved Scans Gallery
+
+    private var savedScansHeader: some View {
+        HStack {
+            Text("Saved 3D Scans")
+                .font(GalleryTheme.title(19, weight: .semibold))
+                .foregroundStyle(GalleryTheme.ink)
+            Spacer()
+            Text("\(store.scans.count) · \(store.formattedStorageUsage)")
+                .font(GalleryTheme.metric(12, weight: .medium))
+                .foregroundStyle(GalleryTheme.inkSecondary)
+        }
+        .padding(.top, 4)
     }
 
     private var selectionActionBar: some View {
@@ -568,11 +432,11 @@ struct ScanLibraryView: View {
                     Text("Delete (\(selectedIDs.count))")
                         .fontWeight(.semibold)
                 }
-                .font(.subheadline)
+                .font(GalleryTheme.body(14, weight: .semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 18)
-                .frame(height: 46)
-                .background(selectedIDs.isEmpty ? Color.red.opacity(0.25) : Color.red)
+                .frame(height: 44)
+                .background(selectedIDs.isEmpty ? Color.red.opacity(0.35) : Color.red)
                 .clipShape(Capsule())
             }
             .disabled(selectedIDs.isEmpty)
@@ -581,43 +445,186 @@ struct ScanLibraryView: View {
                 showDeleteAllConfirm = true
             } label: {
                 Text("Delete All")
-                    .font(.subheadline.weight(.semibold))
+                    .font(GalleryTheme.body(14, weight: .semibold))
                     .foregroundStyle(.red)
                     .padding(.horizontal, 18)
-                    .frame(height: 46)
-                    .background(Color(red: 0.11, green: 0.11, blue: 0.12))
+                    .frame(height: 44)
+                    .background(GalleryTheme.surface)
                     .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.red.opacity(0.45), lineWidth: 0.5))
+                    .overlay(Capsule().stroke(Color.red.opacity(0.4), lineWidth: 1))
             }
             .disabled(store.scans.isEmpty)
         }
-        .shadow(color: .black.opacity(0.75), radius: 16, y: 6)
+        .shadow(color: GalleryTheme.ink.opacity(0.14), radius: 12, y: 4)
     }
+
+    // MARK: - More Tools Sheet
+
+    private var moreToolsSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    toolSheetRow(
+                        title: "3D Object Scan",
+                        subtitle: preferences.objectEngine == .studioPhotogrammetry
+                            ? "Guided turntable capture for sculptures & decor"
+                            : "Quick handheld depth scan for small objects",
+                        icon: "cube"
+                    ) {
+                        showMoreToolsSheet = false
+                        launch(mode: .object)
+                    }
+
+                    toolSheetRow(
+                        title: "Room 3D Scan",
+                        subtitle: "Full spatial mesh & photo texture of a room",
+                        icon: "square.dashed"
+                    ) {
+                        showMoreToolsSheet = false
+                        launch(mode: .space)
+                    }
+
+                    toolSheetRow(
+                        title: "Night Vision LiDAR",
+                        subtitle: "Infrared depth view in dark spaces",
+                        icon: "moon.fill"
+                    ) {
+                        showMoreToolsSheet = false
+                        launch(mode: .night)
+                    }
+                } header: {
+                    Text("Secondary Capture Modes")
+                        .font(GalleryTheme.body(12, weight: .semibold))
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(GalleryTheme.canvas)
+            .navigationTitle("Studio Tools")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { showMoreToolsSheet = false }
+                        .font(GalleryTheme.body(14, weight: .semibold))
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func toolSheetRow(title: String, subtitle: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(GalleryTheme.body(17, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(GalleryTheme.accentSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(GalleryTheme.body(15, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
+                    Text(subtitle)
+                        .font(GalleryTheme.body(12, weight: .regular))
+                        .foregroundStyle(GalleryTheme.inkSecondary)
+                }
+
+                Spacer()
+                Image(systemName: "arrow.up.right")
+                    .font(GalleryTheme.body(12, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.inkSecondary)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Settings & App Guide Sheet
+
+    private var settingsSheet: some View {
+        NavigationStack {
+            List {
+                Section("Quick Wall Art Tips") {
+                    tipRow(number: "1", text: "Stand straight facing a well-lit wall 3 to 8 ft away.")
+                    tipRow(number: "2", text: "Load up to 5 photos in the bottom tray, then drag any photo onto existing art or a blank wall.")
+                    tipRow(number: "3", text: "Set Art Count in Customize if too many small objects appear.")
+                }
+
+                Section("3D Scan Preferences") {
+                    Picker("Object Engine", selection: $preferences.objectEngine) {
+                        ForEach(ObjectCaptureEngine.allCases) { engine in
+                            Text(engine.rawValue).tag(engine)
+                        }
+                    }
+
+                    Picker("Mesh Detail", selection: $preferences.detailPreset) {
+                        ForEach(DetailPreset.allCases) { preset in
+                            Text(preset.rawValue).tag(preset)
+                        }
+                    }
+
+                    Picker("Texture Quality", selection: $preferences.texturePreset) {
+                        ForEach(TextureQualityPreset.allCases) { tp in
+                            Text(tp.rawValue).tag(tp)
+                        }
+                    }
+                }
+
+                Section("About & Privacy") {
+                    HStack {
+                        Text("LiDAR Sensor")
+                        Spacer()
+                        Text(LiDARScanManager.isLiDARAvailable ? "Ready" : "Unavailable")
+                            .foregroundStyle(LiDARScanManager.isLiDARAvailable ? GalleryTheme.sage : GalleryTheme.inkSecondary)
+                    }
+                    HStack {
+                        Text("Saved Models")
+                        Spacer()
+                        Text("\(store.scans.count) (\(store.formattedStorageUsage))")
+                            .font(GalleryTheme.metric(14, weight: .regular))
+                            .foregroundStyle(GalleryTheme.inkSecondary)
+                    }
+                    Text("All camera frames, measurements, and selected photos stay 100% on your iPhone. Nothing is uploaded to external servers.")
+                        .font(GalleryTheme.body(12, weight: .regular))
+                        .foregroundStyle(GalleryTheme.inkSecondary)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(GalleryTheme.canvas)
+            .navigationTitle("Settings & Guide")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { showSettingsSheet = false }
+                        .font(GalleryTheme.body(14, weight: .semibold))
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func tipRow(number: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(number)
+                .font(GalleryTheme.metric(12, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 20, height: 20)
+                .background(GalleryTheme.accent)
+                .clipShape(Circle())
+            Text(text)
+                .font(GalleryTheme.body(13, weight: .regular))
+                .foregroundStyle(GalleryTheme.ink)
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Helpers
 
     private func toggleSelection(_ id: UUID) {
         if selectedIDs.contains(id) {
             selectedIDs.remove(id)
         } else {
             selectedIDs.insert(id)
-        }
-    }
-
-    private func iconForMode(_ mode: ScanMode) -> String {
-        switch mode {
-        case .object: return "cube"
-        case .space: return "square.dashed"
-        case .night: return "moon.fill"
-        }
-    }
-
-    private func subtitleForMode(_ mode: ScanMode) -> String {
-        switch mode {
-        case .object:
-            return preferences.objectEngine == .studioPhotogrammetry ? "Studio 3D" : "\(Int((preferences.voxelSize(for: .object) * 1000).rounded()))mm LiDAR"
-        case .space:
-            return "\(Int((preferences.voxelSize(for: .space) * 1000).rounded()))mm TSDF"
-        case .night:
-            return "Camera Off"
         }
     }
 
@@ -644,35 +651,34 @@ private struct ScanCardView: View {
                     Image(uiImage: thumbnail)
                         .resizable()
                         .scaledToFill()
-                        .frame(height: 170)
+                        .frame(height: 150)
                         .clipped()
                 } else {
                     Rectangle()
-                        .fill(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .frame(height: 170)
+                        .fill(GalleryTheme.surfaceMuted)
+                        .frame(height: 150)
                         .overlay {
                             Image(systemName: "cube")
                                 .font(.title2)
-                                .foregroundStyle(.white.opacity(0.35))
+                                .foregroundStyle(GalleryTheme.inkSecondary.opacity(0.45))
                         }
                 }
 
                 HStack {
-                    HStack(spacing: 4) {
-                        tagPill(metadata.mode.shortLabel)
-                        if metadata.hasNativeUSDZ == true {
-                            tagPill("3D STUDIO")
-                        }
-                        if metadata.hasTextureAtlas == true {
-                            tagPill("UV")
-                        }
-                    }
+                    Text(metadata.mode.shortLabel)
+                        .font(GalleryTheme.body(10, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(GalleryTheme.hudFill)
+                        .clipShape(Capsule())
+
                     Spacer()
                     if isSelecting {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(isSelected ? Color(red: 0.96, green: 0.72, blue: 0.18) : .white.opacity(0.8))
-                            .shadow(color: .black.opacity(0.8), radius: 4)
+                            .font(GalleryTheme.body(20, weight: .semibold))
+                            .foregroundStyle(isSelected ? GalleryTheme.accent : .white)
+                            .shadow(color: .black.opacity(0.45), radius: 3)
                     }
                 }
                 .padding(8)
@@ -680,37 +686,26 @@ private struct ScanCardView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(metadata.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .font(GalleryTheme.body(14, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.ink)
                     .lineLimit(1)
 
-                Text("\(metadata.triangleCount / 1000)k tris · \(metadata.formattedDimensions)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.5))
+                Text(metadata.formattedDimensions)
+                    .font(GalleryTheme.metric(12, weight: .regular))
+                    .foregroundStyle(GalleryTheme.inkSecondary)
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
         }
-        .background(Color(red: 0.075, green: 0.075, blue: 0.085))
+        .background(GalleryTheme.surface)
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
                 .stroke(
-                    isSelected ? Color(red: 0.96, green: 0.72, blue: 0.18) : Color.white.opacity(0.10),
-                    lineWidth: isSelected ? 1.5 : 0.5
+                    isSelected ? GalleryTheme.accent : GalleryTheme.hairline,
+                    lineWidth: isSelected ? 1.8 : 1
                 )
         )
-    }
-
-    private func tagPill(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 9, weight: .bold, design: .monospaced))
-            .foregroundStyle(.white.opacity(0.9))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(Color.black.opacity(0.72))
-            .clipShape(RoundedRectangle(cornerRadius: 5))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.15), lineWidth: 0.5))
     }
 }

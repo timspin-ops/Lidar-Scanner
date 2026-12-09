@@ -208,7 +208,9 @@ enum WallArtAnalyzer {
         cxNorm: Float = 0.5,
         cyNorm: Float = 0.5,
         cameraTransform: simd_float4x4 = matrix_identity_float4x4,
-        timestamp: TimeInterval = 0
+        timestamp: TimeInterval = 0,
+        minDimensionMeters: Float = 0.1016,
+        dismissedCenters: [SIMD3<Float>] = []
     ) -> [DetectedArtwork] {
         guard !rects.isEmpty else { return [] }
 
@@ -230,6 +232,9 @@ enum WallArtAnalyzer {
                 cyNorm: cyNorm,
                 cameraTransform: cameraTransform
             ) else { continue }
+
+            // Strictly vertical walls only — prevents floors, desks, and baseboards from showing up as hanging art
+            guard abs(wallPlane.normal.y) < 0.45 else { continue }
 
             var worldCorners: [SIMD3<Float>] = []
             worldCorners.reserveCapacity(4)
@@ -260,13 +265,25 @@ enum WallArtAnalyzer {
 
             let measuredW = 0.5 * (wTop + wBot)
             let measuredH = 0.5 * (hRight + hLeft)
-            guard measuredW >= 0.08, measuredW <= 3.2, measuredH >= 0.08, measuredH <= 3.2 else {
+            guard measuredW >= minDimensionMeters, measuredW <= 2.4,
+                  measuredH >= minDimensionMeters, measuredH <= 2.4 else {
                 continue
             }
+
+            let aspect = min(measuredW, measuredH) / max(1e-4, max(measuredW, measuredH))
+            guard aspect >= 0.25 else { continue }
+
+            let wSym = abs(wTop - wBot) / max(0.01, max(wTop, wBot))
+            let hSym = abs(hLeft - hRight) / max(0.01, max(hLeft, hRight))
+            guard wSym <= 0.35 && hSym <= 0.35 else { continue }
 
             let center = 0.25 * (worldCorners[0] + worldCorners[1] + worldCorners[2] + worldCorners[3])
             let dist = simd_length(center - camPos)
             guard dist >= 0.25 && dist <= 5.5 else { continue }
+
+            if dismissedCenters.contains(where: { simd_length($0 - center) < 0.16 }) {
+                continue
+            }
 
             rawArtworks.append(
                 DetectedArtwork(
@@ -315,7 +332,8 @@ enum WallArtAnalyzer {
         incoming: [DetectedArtwork],
         timestamp: TimeInterval,
         holdGrace: TimeInterval = 1.2,
-        smoothingAlpha: Float = 0.22
+        smoothingAlpha: Float = 0.22,
+        maxAutoCount: Int? = nil
     ) -> [DetectedArtwork] {
         var result: [DetectedArtwork] = []
         var matchedIncomingIndices: Set<Int> = []
@@ -340,8 +358,8 @@ enum WallArtAnalyzer {
                 updated.lastSeenTimestamp = timestamp
                 updated.confidence = inc.confidence
 
-                // Locked / replaced artworks hold their exact 3D wall geometry rock-steady
-                if !old.isLocked && !old.hasReplacementArt {
+                // Locked / pinned / replaced artworks hold their exact 3D wall geometry rock-steady
+                if !old.isLocked && !old.hasReplacementArt && !old.isPinnedByUser {
                     let a = smoothingAlpha
                     updated.worldCenter = old.worldCenter * (1 - a) + inc.worldCenter * a
                     updated.worldNormal = simd_normalize(old.worldNormal * (1 - a) + inc.worldNormal * a)
@@ -359,13 +377,24 @@ enum WallArtAnalyzer {
                     updated.screenCorners = inc.screenCorners
                 }
                 result.append(updated)
-            } else if old.isLocked || old.hasReplacementArt || (timestamp - old.lastSeenTimestamp) <= holdGrace {
+            } else if old.isLocked || old.hasReplacementArt || old.isPinnedByUser || (timestamp - old.lastSeenTimestamp) <= holdGrace {
                 result.append(old)
             }
         }
 
         for (idx, inc) in incoming.enumerated() where !matchedIncomingIndices.contains(idx) {
             result.append(inc)
+        }
+
+        // If the user picked an explicit Art Count cap (e.g. 3), preserve pinned/replaced/locked
+        // pieces first, then keep the largest remaining auto-detected artworks so clutter falls away.
+        if let cap = maxAutoCount, cap >= 1 {
+            let preserved = result.filter { $0.isLocked || $0.hasReplacementArt || $0.isPinnedByUser }
+            let autoDetected = result
+                .filter { !$0.isLocked && !$0.hasReplacementArt && !$0.isPinnedByUser }
+                .sorted { $0.areaSqMeters > $1.areaSqMeters }
+            let remainingSlots = max(0, cap - preserved.count)
+            result = preserved + Array(autoDetected.prefix(remainingSlots))
         }
 
         // Order consistently left-to-right on screen and assign ART 1, ART 2, ... labels
@@ -378,6 +407,72 @@ enum WallArtAnalyzer {
             result[i].indexLabel = "ART \(i + 1)"
         }
         return result
+    }
+
+    // MARK: - Adjacent Artwork Spacing Readouts
+
+    static func computeNeighborGaps(artworks: [DetectedArtwork]) -> [ArtworkGapMeasurement] {
+        let valid = artworks.filter { $0.screenCorners.count == 4 }
+        guard valid.count >= 2 else { return [] }
+
+        let ordered = valid.sorted { lhs, rhs in
+            let lx = lhs.screenCorners.map(\.x).reduce(0, +) / 4.0
+            let rx = rhs.screenCorners.map(\.x).reduce(0, +) / 4.0
+            return lx < rx
+        }
+
+        var gaps: [ArtworkGapMeasurement] = []
+        for i in 0..<(ordered.count - 1) {
+            let a = ordered[i]
+            let b = ordered[i + 1]
+
+            // Same wall check
+            let nA = simd_normalize(a.worldNormal)
+            let nB = simd_normalize(b.worldNormal)
+            guard abs(simd_dot(nA, nB)) > 0.85 else { continue }
+            let avgN = simd_normalize(nA + nB)
+            let planeOffset = abs(simd_dot(b.worldCenter - a.worldCenter, avgN))
+            guard planeOffset < 0.18 else { continue }
+
+            // Check screen vertical overlap and non-overlapping horizontal order
+            let aMinY = a.screenCorners.map(\.y).min() ?? 0
+            let aMaxY = a.screenCorners.map(\.y).max() ?? 0
+            let bMinY = b.screenCorners.map(\.y).min() ?? 0
+            let bMaxY = b.screenCorners.map(\.y).max() ?? 0
+            guard min(aMaxY, bMaxY) > max(aMinY, bMinY) else { continue }
+
+            let aRightX = 0.5 * (a.screenCorners[1].x + a.screenCorners[2].x)
+            let aRightY = 0.5 * (a.screenCorners[1].y + a.screenCorners[2].y)
+            let bLeftX = 0.5 * (b.screenCorners[0].x + b.screenCorners[3].x)
+            let bLeftY = 0.5 * (b.screenCorners[0].y + b.screenCorners[3].y)
+            guard bLeftX > aRightX + 0.015 else { continue }
+
+            // Horizontal in-plane distance between centers minus half-widths
+            let worldUp = SIMD3<Float>(0, 1, 0)
+            var horizAxis = simd_cross(worldUp, avgN)
+            if simd_length_squared(horizAxis) < 1e-6 {
+                horizAxis = SIMD3<Float>(1, 0, 0)
+            } else {
+                horizAxis = simd_normalize(horizAxis)
+            }
+            let centerHorizDist = abs(simd_dot(b.worldCenter - a.worldCenter, horizAxis))
+            let gapM = centerHorizDist - (a.displayWidthMeters + b.displayWidthMeters) * 0.5
+            guard gapM >= 0.02 && gapM <= 1.50 else { continue }
+
+            let startS = SIMD2<Float>(aRightX, aRightY)
+            let endS = SIMD2<Float>(bLeftX, bLeftY)
+            let midS = (startS + endS) * 0.5
+            gaps.append(
+                ArtworkGapMeasurement(
+                    id: "\(a.id.uuidString)-\(b.id.uuidString)",
+                    gapMeters: gapM,
+                    startScreen: startS,
+                    endScreen: endS,
+                    midScreen: midS
+                )
+            )
+        }
+        return gaps
     }
 
     // MARK: - 2D Hit Testing

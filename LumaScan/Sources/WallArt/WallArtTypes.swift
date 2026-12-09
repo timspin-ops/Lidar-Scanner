@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import simd
 
 enum ArtMeasurementUnit: String, CaseIterable, Identifiable, Sendable {
@@ -84,6 +85,56 @@ enum ArtFrameStyle: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum ArtLabelPlacement: String, CaseIterable, Identifiable, Sendable {
+    case outside = "Outside Art"
+    case inside = "On Art"
+
+    var id: String { rawValue }
+}
+
+enum ArtCountFilter: Int, CaseIterable, Identifiable, Sendable {
+    case auto = 0
+    case one = 1
+    case two = 2
+    case three = 3
+    case four = 4
+    case five = 5
+
+    var id: Int { rawValue }
+
+    var shortLabel: String {
+        self == .auto ? "Auto" : "\(rawValue)"
+    }
+}
+
+struct TrayPhoto: Identifiable, Equatable {
+    let id: UUID
+    let image: UIImage
+
+    static func == (lhs: TrayPhoto, rhs: TrayPhoto) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
+struct ArtPhotoGroup: Identifiable, Equatable {
+    let index: Int
+    var id: Int { index }
+    var name: String
+    var photos: [TrayPhoto]
+
+    var isEmpty: Bool {
+        photos.isEmpty
+    }
+}
+
+struct ArtworkGapMeasurement: Identifiable, Sendable {
+    let id: String
+    let gapMeters: Float
+    let startScreen: SIMD2<Float>
+    let endScreen: SIMD2<Float>
+    let midScreen: SIMD2<Float>
+}
+
 enum StandardCanvasSize: String, CaseIterable, Identifiable, Sendable {
     case matchDetected = "Match"
     case size6x8 = "6×8\""
@@ -141,6 +192,8 @@ struct DetectedArtwork: Identifiable, Equatable, Sendable {
     var lastSeenTimestamp: TimeInterval
     var isLocked: Bool = false
     var hasReplacementArt: Bool = false
+    var isPinnedByUser: Bool = false
+    var assignedTrayPhotoID: UUID? = nil
     var frameStyle: ArtFrameStyle = .galleryBlack
     var sizePreset: StandardCanvasSize = .matchDetected
     var scaleMultiplier: Float = 1.0

@@ -12,6 +12,8 @@ private final class WallArtBridge: @unchecked Sendable {
     var isFrozen = false
     var isVisionBusy = false
     var lastAnalyzeTimestamp: TimeInterval = 0
+    var countFilter: ArtCountFilter = .auto
+    var dismissedCenters: [SIMD3<Float>] = []
     var latestPlanes: [UUID: MeasuredPlaneInput] = [:]
     var latestDepthGrid: [Float] = []
     var latestCameraTransform = matrix_identity_float4x4
@@ -29,12 +31,24 @@ private struct VisionWorkPacket: @unchecked Sendable {
     let cameraTransform: simd_float4x4
     let timestamp: TimeInterval
     let viewportSize: CGSize
+    let countFilter: ArtCountFilter
+    let dismissedCenters: [SIMD3<Float>]
 }
 
 @MainActor
 final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var unit: ArtMeasurementUnit = .inches
-    @Published var hideOverlays: Bool = false
+    @Published var showMeasurements: Bool = true
+    @Published var labelPlacement: ArtLabelPlacement = .outside
+    @Published var countFilter: ArtCountFilter = .auto {
+        didSet {
+            bridge.lock.lock()
+            bridge.countFilter = countFilter
+            bridge.lock.unlock()
+            applyCountFilterImmediately()
+        }
+    }
+    @Published var isPinMode: Bool = false
     @Published var isFrozen: Bool = false {
         didSet {
             bridge.lock.lock()
@@ -43,10 +57,24 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         }
     }
 
-    @Published private(set) var artworks: [DetectedArtwork] = []
+    @Published private(set) var artworks: [DetectedArtwork] = [] {
+        didSet {
+            neighborGaps = WallArtAnalyzer.computeNeighborGaps(artworks: artworks)
+        }
+    }
+    @Published private(set) var neighborGaps: [ArtworkGapMeasurement] = []
+    @Published private(set) var groups: [ArtPhotoGroup] = []
+    @Published var activeGroupIndex: Int = 0
     @Published var selectedArtworkID: UUID?
-    @Published private(set) var trackingMessage: String = "Point camera at framed art on a wall"
-    @Published private(set) var snapshotSavedToast: Bool = false
+    @Published private(set) var dismissedCount: Int = 0
+    @Published private(set) var trackingMessage: String = "Point camera at a wall with framed art"
+    @Published private(set) var statusBannerMessage: String?
+    @Published private(set) var lastCapturedPhoto: UIImage?
+
+    static let maxTrayPhotos = 5
+    static let maxActivePlacedArt = 5
+
+    private let groupStore = WallArtGroupStore()
 
     let isLiDARSupported: Bool = {
         #if !targetEnvironment(simulator)
@@ -70,13 +98,38 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
     nonisolated private let gridHeight = 36
 
     override init() {
+        self.groups = groupStore.loadGroups()
+        if let firstNonEmpty = self.groups.firstIndex(where: { !$0.photos.isEmpty }) {
+            self.activeGroupIndex = firstNonEmpty
+        }
         super.init()
         arSession.delegate = self
+    }
+
+    var safeActiveGroupIndex: Int {
+        min(max(0, activeGroupIndex), max(0, groups.count - 1))
+    }
+
+    var activeGroup: ArtPhotoGroup {
+        guard !groups.isEmpty else { return ArtPhotoGroup(index: 0, name: "Group 1", photos: []) }
+        return groups[safeActiveGroupIndex]
+    }
+
+    var trayPhotos: [TrayPhoto] {
+        activeGroup.photos
+    }
+
+    var hasAnySavedPhotos: Bool {
+        groups.contains { !$0.photos.isEmpty }
     }
 
     var selectedArtwork: DetectedArtwork? {
         guard let id = selectedArtworkID else { return nil }
         return artworks.first { $0.id == id }
+    }
+
+    var activeSwappedOrPinnedCount: Int {
+        artworks.filter { $0.hasReplacementArt || $0.isPinnedByUser }.count
     }
 
     func attachSceneView(_ view: ARSCNView) {
@@ -102,7 +155,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         UIApplication.shared.isIdleTimerDisabled = true
         #if !targetEnvironment(simulator)
         guard ARWorldTrackingConfiguration.isSupported else {
-            trackingMessage = "Wall Art AR requires an iPhone or iPad with ARKit"
+            trackingMessage = "Wall Art AR requires an iPhone with ARKit"
             return
         }
         let config = ARWorldTrackingConfiguration()
@@ -115,7 +168,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         config.environmentTexturing = .automatic
         arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
         #else
-        trackingMessage = "Simulator Gallery Preview — tap a painting to swap art"
+        trackingMessage = "Preview Mode — drag photos onto frames or tap Pin"
         seedSimulatorPreview()
         #endif
     }
@@ -125,18 +178,119 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         arSession.pause()
     }
 
-    // MARK: - Selection & Artwork Replacement Controls
+    // MARK: - 3 Saved Photo Groups & Active Tray
 
-    func selectArtwork(at normalizedPoint: SIMD2<Float>) {
-        // 1. Exact quad hit test first
-        if let hit = artworks.first(where: { WallArtAnalyzer.pointInQuad(normalizedPoint, quad: $0.screenCorners) }) {
-            selectedArtworkID = hit.id
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    func addPhotosToActiveGroup(_ images: [UIImage], autoApply: Bool = true) {
+        guard !images.isEmpty, !groups.isEmpty else { return }
+        let idx = safeActiveGroupIndex
+        var added = 0
+        for img in images {
+            guard groups[idx].photos.count < Self.maxTrayPhotos else { break }
+            groups[idx].photos.append(TrayPhoto(id: UUID(), image: img))
+            added += 1
+        }
+        groupStore.saveGroups(groups)
+
+        if autoApply && added > 0 {
+            applyActiveGroupToWall()
+        } else if added == 0 && groups[idx].photos.count >= Self.maxTrayPhotos {
+            showTransientBanner("\(groups[idx].name) holds up to 5 photos")
+        } else if images.count > added {
+            showTransientBanner("Added \(added) photos (5 max per group)")
+        }
+    }
+
+    func selectGroup(_ index: Int) {
+        guard (0..<groups.count).contains(index) else { return }
+        activeGroupIndex = index
+        if !groups[index].photos.isEmpty {
+            applyActiveGroupToWall()
+            showTransientBanner("Showing \(groups[index].name)")
+        }
+    }
+
+    func applyActiveGroupToWall() {
+        let photos = activeGroup.photos
+        guard !photos.isEmpty else { return }
+
+        if artworks.isEmpty {
+            createPinnedArtwork(at: SIMD2<Float>(0.5, 0.45), trayPhotoID: photos[0].id)
             return
         }
-        // 2. Nearest center fallback within modest tap radius
+
+        relabelArtworksLeftToRight()
+        let countLimit = min(photos.count, Self.maxActivePlacedArt)
+        for i in 0..<artworks.count {
+            let artID = artworks[i].id
+            if i < countLimit {
+                let photo = photos[i]
+                replacementImages[artID] = photo.image
+                artworks[i].assignedTrayPhotoID = photo.id
+                artworks[i].hasReplacementArt = true
+                artworks[i].isLocked = true
+                rebuildArtNode(for: artworks[i], image: photo.image)
+            } else if artworks[i].hasReplacementArt {
+                replacementImages.removeValue(forKey: artID)
+                artNodes[artID]?.removeFromParentNode()
+                artNodes.removeValue(forKey: artID)
+                artworks[i].hasReplacementArt = false
+                artworks[i].assignedTrayPhotoID = nil
+                if !artworks[i].isPinnedByUser {
+                    artworks[i].isLocked = false
+                }
+            }
+        }
+        if selectedArtworkID == nil {
+            selectedArtworkID = artworks.first?.id
+        }
+        syncBridgeArtworks()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func removeTrayPhoto(_ photoID: UUID) {
+        guard !groups.isEmpty else { return }
+        let gIdx = safeActiveGroupIndex
+        groups[gIdx].photos.removeAll { $0.id == photoID }
+        groupStore.saveGroups(groups)
+
+        for i in 0..<artworks.count where artworks[i].assignedTrayPhotoID == photoID {
+            let artID = artworks[i].id
+            replacementImages.removeValue(forKey: artID)
+            artNodes[artID]?.removeFromParentNode()
+            artNodes.removeValue(forKey: artID)
+            artworks[i].hasReplacementArt = false
+            artworks[i].assignedTrayPhotoID = nil
+            if !artworks[i].isPinnedByUser {
+                artworks[i].isLocked = false
+            }
+        }
+        syncBridgeArtworks()
+    }
+
+    func renameGroup(_ index: Int, to newName: String) {
+        guard (0..<groups.count).contains(index) else { return }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        groups[index].name = trimmed.isEmpty ? "Group \(index + 1)" : trimmed
+        groupStore.saveGroups(groups)
+    }
+
+    func clearGroup(_ index: Int) {
+        guard (0..<groups.count).contains(index) else { return }
+        groups[index].photos.removeAll()
+        groupStore.saveGroups(groups)
+        if index == safeActiveGroupIndex {
+            clearAllReplacements()
+        }
+    }
+
+    // MARK: - Selection, Hit Testing & Drag-to-Swap / Pinning
+
+    func artworkID(at normalizedPoint: SIMD2<Float>) -> UUID? {
+        if let hit = artworks.first(where: { WallArtAnalyzer.pointInQuad(normalizedPoint, quad: $0.screenCorners) }) {
+            return hit.id
+        }
         var bestID: UUID?
-        var bestDist: Float = 0.14
+        var bestDist: Float = 0.11
         for art in artworks where !art.screenCorners.isEmpty {
             let cx = art.screenCorners.map(\.x).reduce(0, +) / Float(art.screenCorners.count)
             let cy = art.screenCorners.map(\.y).reduce(0, +) / Float(art.screenCorners.count)
@@ -146,114 +300,206 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
                 bestID = art.id
             }
         }
-        selectedArtworkID = bestID
-        if bestID != nil {
+        return bestID
+    }
+
+    func selectArtwork(at normalizedPoint: SIMD2<Float>) {
+        if let hitID = artworkID(at: normalizedPoint) {
+            selectedArtworkID = hitID
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
         }
+        if isPinMode {
+            pinEmptySpot(at: normalizedPoint)
+        } else {
+            selectedArtworkID = nil
+        }
+    }
+
+    func assignTrayPhoto(_ photoID: UUID, toArtwork artworkID: UUID) {
+        guard let photo = trayPhotos.first(where: { $0.id == photoID }),
+              let idx = artworks.firstIndex(where: { $0.id == artworkID }) else { return }
+
+        let alreadyCounted = artworks[idx].hasReplacementArt || artworks[idx].isPinnedByUser
+        if !alreadyCounted && activeSwappedOrPinnedCount >= Self.maxActivePlacedArt {
+            showTransientBanner("Up to 5 swapped or pinned artworks at once")
+            return
+        }
+
+        replacementImages[artworkID] = photo.image
+        artworks[idx].assignedTrayPhotoID = photoID
+        artworks[idx].hasReplacementArt = true
+        artworks[idx].isLocked = true
+        selectedArtworkID = artworkID
+        syncBridgeArtworks()
+        rebuildArtNode(for: artworks[idx], image: photo.image)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func dropTrayPhoto(_ photoID: UUID, at normalizedPoint: SIMD2<Float>) {
+        if let targetID = artworkID(at: normalizedPoint) {
+            assignTrayPhoto(photoID, toArtwork: targetID)
+        } else {
+            createPinnedArtwork(at: normalizedPoint, trayPhotoID: photoID)
+        }
+    }
+
+    func pinEmptySpot(at normalizedPoint: SIMD2<Float>) {
+        createPinnedArtwork(at: normalizedPoint, trayPhotoID: nil)
+    }
+
+    private func createPinnedArtwork(at normalizedPoint: SIMD2<Float>, trayPhotoID: UUID?) {
+        guard activeSwappedOrPinnedCount < Self.maxActivePlacedArt else {
+            showTransientBanner("Up to 5 swapped or pinned artworks at once")
+            return
+        }
+
+        let photo = trayPhotoID.flatMap { id in trayPhotos.first(where: { $0.id == id }) }
+        let hit = wallHit(at: normalizedPoint)
+        let preset: StandardCanvasSize = .size16x20
+        let dim: SIMD2<Float>
+        if let img = photo?.image,
+           let matched = preset.dimensionsMeters(matchingAspectOf: Float(img.size.width), height: Float(img.size.height)) {
+            dim = matched
+        } else {
+            dim = SIMD2<Float>(0.3556, 0.4572) // 14 x 18 in default pinned spot
+        }
+
+        let worldCorners = recomputeWorldCorners(
+            around: hit.point,
+            normal: hit.normal,
+            width: dim.x,
+            height: dim.y
+        )
+        let screenCorners = projectWorldCorners(worldCorners, fallbackCenterNorm: normalizedPoint, width: dim.x, height: dim.y)
+
+        bridge.lock.lock()
+        let camT = bridge.latestCameraTransform
+        bridge.lock.unlock()
+        let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+
+        let newID = UUID()
+        let newArt = DetectedArtwork(
+            id: newID,
+            indexLabel: "ART \(artworks.count + 1)",
+            worldCenter: hit.point,
+            worldNormal: hit.normal,
+            worldCorners: worldCorners,
+            screenCorners: screenCorners,
+            widthMeters: dim.x,
+            heightMeters: dim.y,
+            areaSqMeters: dim.x * dim.y,
+            distanceMeters: max(0.3, simd_length(hit.point - camPos)),
+            confidence: 1.0,
+            lastSeenTimestamp: CACurrentMediaTime(),
+            isLocked: true,
+            hasReplacementArt: photo != nil,
+            isPinnedByUser: true,
+            assignedTrayPhotoID: photo?.id,
+            frameStyle: .galleryBlack,
+            sizePreset: photo != nil ? preset : .matchDetected,
+            scaleMultiplier: 1.0
+        )
+
+        artworks.append(newArt)
+        relabelArtworksLeftToRight()
+        selectedArtworkID = newID
+        if let img = photo?.image {
+            replacementImages[newID] = img
+            rebuildArtNode(for: newArt, image: img)
+        } else {
+            showTransientBanner("Spot pinned — drag or tap a photo to place")
+        }
+        syncBridgeArtworks()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func handleArtworkDragDrop(sourceID: UUID, to normalizedPoint: SIMD2<Float>) {
+        guard let srcIdx = artworks.firstIndex(where: { $0.id == sourceID }) else { return }
+
+        if let dstID = artworkID(at: normalizedPoint), dstID != sourceID,
+           let dstIdx = artworks.firstIndex(where: { $0.id == dstID }) {
+            let srcImg = replacementImages[sourceID]
+            let dstImg = replacementImages[dstID]
+            let srcPhotoID = artworks[srcIdx].assignedTrayPhotoID
+            let dstPhotoID = artworks[dstIdx].assignedTrayPhotoID
+
+            if srcImg == nil && dstImg == nil {
+                selectedArtworkID = dstID
+                return
+            }
+
+            if let sImg = srcImg, let dImg = dstImg {
+                // Swap photos between two artworks
+                replacementImages[sourceID] = dImg
+                replacementImages[dstID] = sImg
+                artworks[srcIdx].assignedTrayPhotoID = dstPhotoID
+                artworks[dstIdx].assignedTrayPhotoID = srcPhotoID
+                rebuildArtNode(for: artworks[srcIdx], image: dImg)
+                rebuildArtNode(for: artworks[dstIdx], image: sImg)
+            } else if let sImg = srcImg {
+                // Move photo from source onto destination artwork
+                let dstAlreadyCounted = artworks[dstIdx].hasReplacementArt || artworks[dstIdx].isPinnedByUser
+                if !dstAlreadyCounted && artworks[srcIdx].isPinnedByUser && activeSwappedOrPinnedCount >= Self.maxActivePlacedArt {
+                    showTransientBanner("Up to 5 swapped or pinned artworks at once")
+                    return
+                }
+                replacementImages[dstID] = sImg
+                artworks[dstIdx].assignedTrayPhotoID = srcPhotoID
+                artworks[dstIdx].hasReplacementArt = true
+                artworks[dstIdx].isLocked = true
+                rebuildArtNode(for: artworks[dstIdx], image: sImg)
+
+                replacementImages.removeValue(forKey: sourceID)
+                artNodes[sourceID]?.removeFromParentNode()
+                artNodes.removeValue(forKey: sourceID)
+                artworks[srcIdx].hasReplacementArt = false
+                artworks[srcIdx].assignedTrayPhotoID = nil
+                if !artworks[srcIdx].isPinnedByUser {
+                    artworks[srcIdx].isLocked = false
+                }
+            }
+            selectedArtworkID = dstID
+            syncBridgeArtworks()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            return
+        }
+
+        // Dropped onto open wall space -> reposition artwork to new spot on wall
+        let hit = wallHit(at: normalizedPoint)
+        let w = artworks[srcIdx].displayWidthMeters
+        let h = artworks[srcIdx].displayHeightMeters
+        let worldCorners = recomputeWorldCorners(around: hit.point, normal: hit.normal, width: w, height: h)
+        let screenCorners = projectWorldCorners(worldCorners, fallbackCenterNorm: normalizedPoint, width: w, height: h)
+
+        artworks[srcIdx].worldCenter = hit.point
+        artworks[srcIdx].worldNormal = hit.normal
+        artworks[srcIdx].worldCorners = worldCorners
+        artworks[srcIdx].screenCorners = screenCorners
+        artworks[srcIdx].isLocked = true
+        artworks[srcIdx].isPinnedByUser = true
+        relabelArtworksLeftToRight()
+        syncBridgeArtworks()
+
+        if let img = replacementImages[sourceID] {
+            rebuildArtNode(for: artworks[srcIdx], image: img)
+        }
+        selectedArtworkID = sourceID
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     func applyReplacementPhoto(_ image: UIImage, to artworkID: UUID) {
         guard let idx = artworks.firstIndex(where: { $0.id == artworkID }) else { return }
+        let alreadyCounted = artworks[idx].hasReplacementArt || artworks[idx].isPinnedByUser
+        if !alreadyCounted && activeSwappedOrPinnedCount >= Self.maxActivePlacedArt {
+            showTransientBanner("Up to 5 swapped or pinned artworks at once")
+            return
+        }
         replacementImages[artworkID] = image
         artworks[idx].hasReplacementArt = true
         artworks[idx].isLocked = true
         syncBridgeArtworks()
         rebuildArtNode(for: artworks[idx], image: image)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-    }
-
-    func placeNewArtOnWall(image: UIImage, defaultPreset: StandardCanvasSize = .size16x20) {
-        bridge.lock.lock()
-        let camT = bridge.latestCameraTransform
-        let intr = bridge.latestIntrinsics
-        let depths = bridge.latestDepthGrid
-        let planes = Array(bridge.latestPlanes.values)
-        bridge.lock.unlock()
-
-        let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
-        let centerCorners = [
-            SIMD2<Float>(0.36, 0.34),
-            SIMD2<Float>(0.64, 0.34),
-            SIMD2<Float>(0.64, 0.62),
-            SIMD2<Float>(0.36, 0.62)
-        ]
-
-        let wallHit = WallArtAnalyzer.fitWallPlane(
-            depths: depths,
-            width: gridWidth,
-            height: gridHeight,
-            rectCornersNorm: centerCorners,
-            planes: planes,
-            fxNorm: intr.fx,
-            fyNorm: intr.fy,
-            cxNorm: intr.cx,
-            cyNorm: intr.cy,
-            cameraTransform: camT
-        )
-
-        let centerWorld: SIMD3<Float>
-        let wallNormal: SIMD3<Float>
-        if let wallHit {
-            centerWorld = wallHit.point
-            wallNormal = wallHit.normal
-        } else {
-            let forward = -SIMD3<Float>(camT.columns.2.x, camT.columns.2.y, camT.columns.2.z)
-            centerWorld = camPos + simd_normalize(forward) * 1.65
-            wallNormal = -simd_normalize(forward)
-        }
-
-        let dim = defaultPreset.dimensionsMeters(matchingAspectOf: Float(image.size.width), height: Float(image.size.height))
-            ?? SIMD2<Float>(0.4064, 0.508)
-        let worldUp = SIMD3<Float>(0, 1, 0)
-        var right = simd_cross(worldUp, wallNormal)
-        if simd_length_squared(right) < 1e-6 {
-            right = SIMD3<Float>(1, 0, 0)
-        } else {
-            right = simd_normalize(right)
-        }
-        let up = simd_normalize(simd_cross(wallNormal, right))
-        let hw = dim.x * 0.5
-        let hh = dim.y * 0.5
-        let cornersWorld = [
-            centerWorld - right * hw + up * hh,
-            centerWorld + right * hw + up * hh,
-            centerWorld + right * hw - up * hh,
-            centerWorld - right * hw - up * hh
-        ]
-        let screenCorners: [SIMD2<Float>] = isLiDARSupported
-            ? cornersWorld.map { projectToNormalized($0) }
-            : [
-                SIMD2<Float>(0.32, 0.28),
-                SIMD2<Float>(0.68, 0.28),
-                SIMD2<Float>(0.68, 0.66),
-                SIMD2<Float>(0.32, 0.66)
-            ]
-
-        let newArt = DetectedArtwork(
-            id: UUID(),
-            indexLabel: "ART \(artworks.count + 1)",
-            worldCenter: centerWorld,
-            worldNormal: wallNormal,
-            worldCorners: cornersWorld,
-            screenCorners: screenCorners,
-            widthMeters: dim.x,
-            heightMeters: dim.y,
-            areaSqMeters: dim.x * dim.y,
-            distanceMeters: simd_length(centerWorld - camPos),
-            confidence: 1.0,
-            lastSeenTimestamp: CACurrentMediaTime(),
-            isLocked: true,
-            hasReplacementArt: true,
-            frameStyle: .galleryBlack,
-            sizePreset: defaultPreset,
-            scaleMultiplier: 1.0
-        )
-
-        artworks.append(newArt)
-        selectedArtworkID = newArt.id
-        replacementImages[newArt.id] = image
-        syncBridgeArtworks()
-        rebuildArtNode(for: newArt, image: image)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
@@ -271,20 +517,14 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         guard let id = selectedArtworkID,
               let idx = artworks.firstIndex(where: { $0.id == id }) else { return }
         artworks[idx].sizePreset = preset
-        syncBridgeArtworks()
-        if let img = replacementImages[id] {
-            rebuildArtNode(for: artworks[idx], image: img)
-        }
+        refreshBoundsForSelected(at: idx)
     }
 
     func updateSelectedScale(_ scale: Float) {
         guard let id = selectedArtworkID,
               let idx = artworks.firstIndex(where: { $0.id == id }) else { return }
-        artworks[idx].scaleMultiplier = max(0.5, min(1.6, scale))
-        syncBridgeArtworks()
-        if let img = replacementImages[id] {
-            rebuildArtNode(for: artworks[idx], image: img)
-        }
+        artworks[idx].scaleMultiplier = max(0.5, min(1.5, scale))
+        refreshBoundsForSelected(at: idx)
     }
 
     func toggleLockSelected() {
@@ -296,19 +536,68 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
 
     func removeReplacementArt(for id: UUID) {
         guard let idx = artworks.firstIndex(where: { $0.id == id }) else { return }
-        artworks[idx].hasReplacementArt = false
-        artworks[idx].isLocked = false
-        artworks[idx].scaleMultiplier = 1.0
-        artworks[idx].sizePreset = .matchDetected
         replacementImages.removeValue(forKey: id)
         artNodes[id]?.removeFromParentNode()
         artNodes.removeValue(forKey: id)
+
+        if artworks[idx].isPinnedByUser && !artworks[idx].hasReplacementArt {
+            // Unpin empty pin
+            artworks.remove(at: idx)
+            relabelArtworksLeftToRight()
+            selectedArtworkID = artworks.first?.id
+        } else if artworks[idx].isPinnedByUser {
+            // Keep pin, remove only the photo
+            artworks[idx].hasReplacementArt = false
+            artworks[idx].assignedTrayPhotoID = nil
+            artworks[idx].scaleMultiplier = 1.0
+            artworks[idx].sizePreset = .matchDetected
+        } else {
+            artworks[idx].hasReplacementArt = false
+            artworks[idx].assignedTrayPhotoID = nil
+            artworks[idx].isLocked = false
+            artworks[idx].scaleMultiplier = 1.0
+            artworks[idx].sizePreset = .matchDetected
+        }
         syncBridgeArtworks()
     }
 
+    func dismissArtwork(_ id: UUID) {
+        guard let idx = artworks.firstIndex(where: { $0.id == id }) else { return }
+        let center = artworks[idx].worldCenter
+        let wasPinnedOnly = artworks[idx].isPinnedByUser
+
+        replacementImages.removeValue(forKey: id)
+        artNodes[id]?.removeFromParentNode()
+        artNodes.removeValue(forKey: id)
+        artworks.remove(at: idx)
+
+        if !wasPinnedOnly {
+            bridge.lock.lock()
+            bridge.dismissedCenters.append(center)
+            let count = bridge.dismissedCenters.count
+            bridge.lock.unlock()
+            dismissedCount = count
+        }
+
+        relabelArtworksLeftToRight()
+        selectedArtworkID = artworks.first?.id
+        syncBridgeArtworks()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func resetDismissed() {
+        bridge.lock.lock()
+        bridge.dismissedCenters.removeAll()
+        bridge.lock.unlock()
+        dismissedCount = 0
+        showTransientBanner("Ignored areas reset")
+    }
+
     func clearAllReplacements() {
+        artworks.removeAll { $0.isPinnedByUser }
         for i in 0..<artworks.count {
             artworks[i].hasReplacementArt = false
+            artworks[i].assignedTrayPhotoID = nil
             artworks[i].isLocked = false
             artworks[i].scaleMultiplier = 1.0
             artworks[i].sizePreset = .matchDetected
@@ -318,6 +607,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             node.removeFromParentNode()
         }
         artNodes.removeAll()
+        relabelArtworksLeftToRight()
         syncBridgeArtworks()
     }
 
@@ -325,15 +615,331 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         replacementImages[id]
     }
 
-    func saveWallSnapshot() {
-        guard let snap = scnView?.snapshot() else { return }
-        UIImageWriteToSavedPhotosAlbum(snap, nil, nil, nil)
-        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-        snapshotSavedToast = true
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
-            self?.snapshotSavedToast = false
+    func wallSizeSummaryText() -> String {
+        guard !artworks.isEmpty else { return "No artworks detected on wall." }
+        var lines = ["Wallwright Wall Art Measurements"]
+        for art in artworks {
+            let dim = unit.formatDimensions(width: art.displayWidthMeters, height: art.displayHeightMeters)
+            let tag = art.hasReplacementArt ? " (Virtual Photo)" : (art.isPinnedByUser ? " (Pinned)" : "")
+            lines.append("• \(art.indexLabel): \(dim)\(tag)")
         }
+        if !neighborGaps.isEmpty {
+            let gapStrs = neighborGaps.map { unit.formatLength($0.gapMeters) }
+            lines.append("Spacing between pieces: \(gapStrs.joined(separator: ", "))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func saveWallSnapshot() {
+        guard let rendered = captureCompositeWallPhoto() else { return }
+        UIImageWriteToSavedPhotosAlbum(rendered, nil, nil, nil)
+        lastCapturedPhoto = rendered
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        showTransientBanner("Photo saved", durationSeconds: 3.8)
+    }
+
+    func captureSnapshotImage() -> UIImage? {
+        captureCompositeWallPhoto()
+    }
+
+    private func captureCompositeWallPhoto() -> UIImage? {
+        guard let base = scnView?.snapshot() else { return nil }
+        guard showMeasurements && !artworks.isEmpty else { return base }
+
+        let size = base.size
+        guard size.width > 10, size.height > 10 else { return base }
+
+        let u = unit
+        let placement = labelPlacement
+        let currentArtworks = artworks
+        let currentGaps = neighborGaps
+
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            base.draw(in: CGRect(origin: .zero, size: size))
+            let cg = ctx.cgContext
+
+            let badgeFill = UIColor(red: 0.975, green: 0.968, blue: 0.952, alpha: 0.94)
+            let badgeStroke = UIColor(red: 0.78, green: 0.75, blue: 0.70, alpha: 1.0)
+            let inkColor = UIColor(red: 0.090, green: 0.086, blue: 0.078, alpha: 1.0)
+            let sageColor = UIColor(red: 0.180, green: 0.435, blue: 0.369, alpha: 1.0)
+            let terracottaColor = UIColor(red: 0.722, green: 0.365, blue: 0.231, alpha: 1.0)
+
+            for art in currentArtworks where art.screenCorners.count == 4 {
+                let pts = art.screenCorners.map {
+                    CGPoint(x: CGFloat($0.x) * size.width, y: CGFloat($0.y) * size.height)
+                }
+
+                // Draw crisp corner brackets
+                let strokeColor = art.hasReplacementArt ? sageColor : UIColor.white
+                cg.setStrokeColor(strokeColor.cgColor)
+                cg.setLineWidth(2.4)
+                for i in 0..<4 {
+                    let cur = pts[i]
+                    let prev = pts[(i + 3) % 4]
+                    let next = pts[(i + 1) % 4]
+                    let v1 = CGPoint(x: cur.x + (prev.x - cur.x) * 0.16, y: cur.y + (prev.y - cur.y) * 0.16)
+                    let v2 = CGPoint(x: cur.x + (next.x - cur.x) * 0.16, y: cur.y + (next.y - cur.y) * 0.16)
+                    cg.move(to: v1)
+                    cg.addLine(to: cur)
+                    cg.addLine(to: v2)
+                    cg.strokePath()
+                }
+
+                // Dimension pill (outside above frame when swapped & Outside Art selected)
+                let minX = pts.map(\.x).min() ?? 0
+                let maxX = pts.map(\.x).max() ?? 0
+                let minY = pts.map(\.y).min() ?? 0
+                let maxY = pts.map(\.y).max() ?? 0
+                let midX = 0.5 * (minX + maxX)
+                let midY = 0.5 * (minY + maxY)
+
+                let badgeCenter: CGPoint
+                if art.hasReplacementArt && placement == .outside {
+                    let rawY = (minY > 90) ? (minY - 24) : (maxY + 24)
+                    badgeCenter = CGPoint(
+                        x: max(76, min(size.width - 76, midX)),
+                        y: max(44, min(size.height - 44, rawY))
+                    )
+                } else {
+                    badgeCenter = CGPoint(
+                        x: max(76, min(size.width - 76, midX)),
+                        y: max(44, min(size.height - 44, midY))
+                    )
+                }
+
+                let dimText = u.formatDimensions(width: art.displayWidthMeters, height: art.displayHeightMeters)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold),
+                    .foregroundColor: inkColor
+                ]
+                let textSize = (dimText as NSString).size(withAttributes: attrs)
+                let w = max(textSize.width + 20, 96)
+                let h: CGFloat = 28
+                let pillRect = CGRect(x: badgeCenter.x - w * 0.5, y: badgeCenter.y - h * 0.5, width: w, height: h)
+                let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: 9)
+                badgeFill.setFill()
+                pillPath.fill()
+                (art.hasReplacementArt ? terracottaColor : badgeStroke).setStroke()
+                pillPath.lineWidth = 1.1
+                pillPath.stroke()
+
+                let textOrigin = CGPoint(
+                    x: badgeCenter.x - textSize.width * 0.5,
+                    y: badgeCenter.y - textSize.height * 0.5
+                )
+                (dimText as NSString).draw(at: textOrigin, withAttributes: attrs)
+            }
+
+            // Draw neighbor gaps
+            for gap in currentGaps {
+                let p1 = CGPoint(x: CGFloat(gap.startScreen.x) * size.width, y: CGFloat(gap.startScreen.y) * size.height)
+                let p2 = CGPoint(x: CGFloat(gap.endScreen.x) * size.width, y: CGFloat(gap.endScreen.y) * size.height)
+                cg.setStrokeColor(UIColor.white.withAlphaComponent(0.85).cgColor)
+                cg.setLineWidth(1.4)
+                cg.setLineDash(phase: 0, lengths: [4, 3])
+                cg.move(to: p1)
+                cg.addLine(to: p2)
+                cg.strokePath()
+                cg.setLineDash(phase: 0, lengths: [])
+
+                let mid = CGPoint(x: CGFloat(gap.midScreen.x) * size.width, y: CGFloat(gap.midScreen.y) * size.height)
+                let gText = u.formatLength(gap.gapMeters)
+                let gAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                    .foregroundColor: inkColor
+                ]
+                let gSize = (gText as NSString).size(withAttributes: gAttrs)
+                let gRect = CGRect(x: mid.x - (gSize.width + 12) * 0.5, y: mid.y - 10, width: gSize.width + 12, height: 20)
+                let gPath = UIBezierPath(roundedRect: gRect, cornerRadius: 10)
+                badgeFill.setFill()
+                gPath.fill()
+                badgeStroke.setStroke()
+                gPath.lineWidth = 0.8
+                gPath.stroke()
+                (gText as NSString).draw(
+                    at: CGPoint(x: mid.x - gSize.width * 0.5, y: mid.y - gSize.height * 0.5),
+                    withAttributes: gAttrs
+                )
+            }
+        }
+    }
+
+    private func showTransientBanner(_ message: String, durationSeconds: Double = 2.2) {
+        statusBannerMessage = message
+        Task { @MainActor [weak self] in
+            let nanos = UInt64(durationSeconds * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            if self?.statusBannerMessage == message {
+                self?.statusBannerMessage = nil
+                if message == "Photo saved" {
+                    self?.lastCapturedPhoto = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - Geometry Helpers
+
+    private func refreshBoundsForSelected(at idx: Int) {
+        let art = artworks[idx]
+        let corners = recomputeWorldCorners(
+            around: art.worldCenter,
+            normal: art.worldNormal,
+            width: art.displayWidthMeters,
+            height: art.displayHeightMeters
+        )
+        let centerNorm: SIMD2<Float>
+        if !art.screenCorners.isEmpty {
+            centerNorm = art.screenCorners.reduce(.zero, +) / Float(art.screenCorners.count)
+        } else {
+            centerNorm = SIMD2<Float>(0.5, 0.45)
+        }
+        artworks[idx].worldCorners = corners
+        artworks[idx].screenCorners = projectWorldCorners(
+            corners,
+            fallbackCenterNorm: centerNorm,
+            width: art.displayWidthMeters,
+            height: art.displayHeightMeters
+        )
+        syncBridgeArtworks()
+        if let img = replacementImages[art.id] {
+            rebuildArtNode(for: artworks[idx], image: img)
+        }
+    }
+
+    private func applyCountFilterImmediately() {
+        guard let cap = (countFilter == .auto ? nil : Optional(countFilter.rawValue)), cap >= 1 else { return }
+        let preserved = artworks.filter { $0.isLocked || $0.hasReplacementArt || $0.isPinnedByUser }
+        let autoDetected = artworks
+            .filter { !$0.isLocked && !$0.hasReplacementArt && !$0.isPinnedByUser }
+            .sorted { $0.areaSqMeters > $1.areaSqMeters }
+        let remainingSlots = max(0, cap - preserved.count)
+        let kept = preserved + Array(autoDetected.prefix(remainingSlots))
+        artworks = kept
+        relabelArtworksLeftToRight()
+        if let sel = selectedArtworkID, !artworks.contains(where: { $0.id == sel }) {
+            selectedArtworkID = artworks.first?.id
+        }
+        syncBridgeArtworks()
+    }
+
+    private func relabelArtworksLeftToRight() {
+        artworks.sort { lhs, rhs in
+            let lx = lhs.screenCorners.isEmpty ? lhs.worldCenter.x : (lhs.screenCorners.map(\.x).reduce(0, +) / Float(lhs.screenCorners.count))
+            let rx = rhs.screenCorners.isEmpty ? rhs.worldCenter.x : (rhs.screenCorners.map(\.x).reduce(0, +) / Float(rhs.screenCorners.count))
+            return lx < rx
+        }
+        for i in 0..<artworks.count {
+            artworks[i].indexLabel = "ART \(i + 1)"
+        }
+    }
+
+    private func wallHit(at normalizedPoint: SIMD2<Float>) -> (point: SIMD3<Float>, normal: SIMD3<Float>) {
+        bridge.lock.lock()
+        let camT = bridge.latestCameraTransform
+        let intr = bridge.latestIntrinsics
+        let depths = bridge.latestDepthGrid
+        let planes = Array(bridge.latestPlanes.values)
+        bridge.lock.unlock()
+
+        let minX = max(0.02, normalizedPoint.x - 0.10)
+        let maxX = min(0.98, normalizedPoint.x + 0.10)
+        let minY = max(0.02, normalizedPoint.y - 0.10)
+        let maxY = min(0.98, normalizedPoint.y + 0.10)
+        let box = [
+            SIMD2<Float>(minX, minY),
+            SIMD2<Float>(maxX, minY),
+            SIMD2<Float>(maxX, maxY),
+            SIMD2<Float>(minX, maxY)
+        ]
+
+        if let fitted = WallArtAnalyzer.fitWallPlane(
+            depths: depths,
+            width: gridWidth,
+            height: gridHeight,
+            rectCornersNorm: box,
+            planes: planes,
+            fxNorm: intr.fx,
+            fyNorm: intr.fy,
+            cxNorm: intr.cx,
+            cyNorm: intr.cy,
+            cameraTransform: camT
+        ) {
+            return fitted
+        }
+
+        let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+        let ray = WallArtAnalyzer.rayDirectionPortraitNormalized(
+            nx: normalizedPoint.x,
+            ny: normalizedPoint.y,
+            fxNorm: intr.fx,
+            fyNorm: intr.fy,
+            cxNorm: intr.cx,
+            cyNorm: intr.cy,
+            cameraTransform: camT
+        )
+
+        for p in planes where abs(p.normal.y) < 0.45 {
+            if let t = WallArtAnalyzer.intersectRayWithPlane(
+                rayOrigin: camPos,
+                rayDir: ray,
+                planePoint: p.center,
+                planeNormal: p.normal
+            ) {
+                var n = simd_normalize(p.normal)
+                if simd_dot(n, -ray) < 0 { n = -n }
+                return (camPos + ray * t, n)
+            }
+        }
+
+        return (camPos + ray * 1.65, -ray)
+    }
+
+    private func recomputeWorldCorners(
+        around centerWorld: SIMD3<Float>,
+        normal wallNormal: SIMD3<Float>,
+        width: Float,
+        height: Float
+    ) -> [SIMD3<Float>] {
+        let normal = simd_normalize(wallNormal)
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        var right = simd_cross(worldUp, normal)
+        if simd_length_squared(right) < 1e-6 {
+            right = SIMD3<Float>(1, 0, 0)
+        } else {
+            right = simd_normalize(right)
+        }
+        let up = simd_normalize(simd_cross(normal, right))
+        let hw = width * 0.5
+        let hh = height * 0.5
+        return [
+            centerWorld - right * hw + up * hh,
+            centerWorld + right * hw + up * hh,
+            centerWorld + right * hw - up * hh,
+            centerWorld - right * hw - up * hh
+        ]
+    }
+
+    private func projectWorldCorners(
+        _ cornersWorld: [SIMD3<Float>],
+        fallbackCenterNorm: SIMD2<Float>,
+        width: Float,
+        height: Float
+    ) -> [SIMD2<Float>] {
+        if isLiDARSupported {
+            return cornersWorld.map { projectToNormalized($0) }
+        }
+        let hwNorm = max(0.06, min(0.24, width * 0.42))
+        let hhNorm = max(0.06, min(0.26, height * 0.36))
+        let cx = max(hwNorm + 0.04, min(0.96 - hwNorm, fallbackCenterNorm.x))
+        let cy = max(hhNorm + 0.10, min(0.84 - hhNorm, fallbackCenterNorm.y))
+        return [
+            SIMD2<Float>(cx - hwNorm, cy - hhNorm),
+            SIMD2<Float>(cx + hwNorm, cy - hhNorm),
+            SIMD2<Float>(cx + hwNorm, cy + hhNorm),
+            SIMD2<Float>(cx - hwNorm, cy + hhNorm)
+        ]
     }
 
     private func syncBridgeArtworks() {
@@ -499,7 +1105,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         }
     }
 
-    // MARK: - Simulator Preview
+    // MARK: - Preview Seed (Simulator / No-LiDAR Fallback)
 
     private func seedSimulatorPreview() {
         let sampleArt = [
@@ -520,8 +1126,8 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
                     SIMD2<Float>(0.32, 0.44),
                     SIMD2<Float>(0.10, 0.44)
                 ],
-                widthMeters: 0.1524,   // 6 in
-                heightMeters: 0.2032,  // 8 in
+                widthMeters: 0.1524,
+                heightMeters: 0.2032,
                 areaSqMeters: 0.1524 * 0.2032,
                 distanceMeters: 1.6,
                 confidence: 0.94,
@@ -544,8 +1150,8 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
                     SIMD2<Float>(0.65, 0.50),
                     SIMD2<Float>(0.36, 0.50)
                 ],
-                widthMeters: 0.3048,   // 12 in
-                heightMeters: 0.4064,  // 16 in
+                widthMeters: 0.3048,
+                heightMeters: 0.4064,
                 areaSqMeters: 0.3048 * 0.4064,
                 distanceMeters: 1.6,
                 confidence: 0.96,
@@ -568,8 +1174,8 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
                     SIMD2<Float>(0.91, 0.45),
                     SIMD2<Float>(0.69, 0.45)
                 ],
-                widthMeters: 0.2032,   // 8 in
-                heightMeters: 0.2540,  // 10 in
+                widthMeters: 0.2032,
+                heightMeters: 0.2540,
                 areaSqMeters: 0.2032 * 0.2540,
                 distanceMeters: 1.6,
                 confidence: 0.92,
@@ -635,10 +1241,12 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         bridge.lock.lock()
         let frozen = bridge.isFrozen
         let vpSize = bridge.viewportSize
+        let activeFilter = bridge.countFilter
+        let dismissed = bridge.dismissedCenters
         bridge.latestCameraTransform = camT
         bridge.latestIntrinsics = (fxNorm, fyNorm, cxNorm, cyNorm)
 
-        // 1. Re-project currently tracked 3D wall corners every frame for rock-solid overlay tracking
+        // 1. Re-project tracked 3D wall corners every frame for rock-solid overlay sync
         var reprojected = bridge.trackedArtworks
         let hasTracked = !reprojected.isEmpty
         if hasTracked {
@@ -694,7 +1302,9 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             intrinsics: (fxNorm, fyNorm, cxNorm, cyNorm),
             cameraTransform: camT,
             timestamp: frame.timestamp,
-            viewportSize: vpSize
+            viewportSize: vpSize,
+            countFilter: activeFilter,
+            dismissedCenters: dismissed
         )
 
         visionQueue.async { [weak self] in
@@ -722,10 +1332,10 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
 
         let request = VNDetectRectanglesRequest()
         request.maximumObservations = 10
-        request.minimumConfidence = 0.52
-        request.minimumSize = 0.06
-        request.minimumAspectRatio = 0.25
-        request.quadratureTolerance = 22.0
+        request.minimumConfidence = 0.65
+        request.minimumSize = 0.07
+        request.minimumAspectRatio = 0.28
+        request.quadratureTolerance = 16.0
 
         let handler = VNImageRequestHandler(cvPixelBuffer: packet.pixelBuffer, orientation: .right, options: [:])
         do {
@@ -746,6 +1356,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             )
         }
 
+        let minDim: Float = (packet.countFilter == .auto) ? 0.1016 : 0.06
         let measured = WallArtAnalyzer.measureVisionRectangles(
             rects: visionRects,
             depths: packet.depthGrid,
@@ -757,15 +1368,20 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             cxNorm: packet.intrinsics.cx,
             cyNorm: packet.intrinsics.cy,
             cameraTransform: packet.cameraTransform,
-            timestamp: packet.timestamp
+            timestamp: packet.timestamp,
+            minDimensionMeters: minDim,
+            dismissedCenters: packet.dismissedCenters
         )
+
+        let maxCount: Int? = (packet.countFilter == .auto) ? nil : packet.countFilter.rawValue
 
         bridge.lock.lock()
         let prev = bridge.trackedArtworks
         var merged = WallArtAnalyzer.reconcileDetections(
             existing: prev,
             incoming: measured,
-            timestamp: packet.timestamp
+            timestamp: packet.timestamp,
+            maxAutoCount: maxCount
         )
         let vpSize = bridge.viewportSize
         for i in 0..<merged.count where merged[i].worldCorners.count == 4 {
@@ -783,15 +1399,13 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             self.artworks = mergedSnapshot
             if let sel = self.selectedArtworkID, !mergedSnapshot.contains(where: { $0.id == sel }) {
                 self.selectedArtworkID = mergedSnapshot.first?.id
-            } else if self.selectedArtworkID == nil {
-                self.selectedArtworkID = mergedSnapshot.first?.id
             }
             if mergedSnapshot.isEmpty {
-                self.trackingMessage = "Aim at framed paintings or posters on a wall"
+                self.trackingMessage = "Aim at framed art or tap Pin to mark a spot"
             } else if mergedSnapshot.count == 1 {
-                self.trackingMessage = "1 artwork measured · tap it or pick a photo to swap"
+                self.trackingMessage = "1 piece ready · drag a photo onto it to swap"
             } else {
-                self.trackingMessage = "\(mergedSnapshot.count) artworks measured simultaneously · tap one to edit"
+                self.trackingMessage = "\(mergedSnapshot.count) pieces ready · drag photos to swap or move"
             }
         }
     }

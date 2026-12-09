@@ -1,205 +1,175 @@
 import SwiftUI
-import simd
 
-/// 3.4-second 3D LiDAR point-cloud laser sweep launch animation.
+/// 1.65s Light Gallery triptych reveal splash for Wallwright.
 struct AnimatedSplashView: View {
     let onFinished: () -> Void
 
-    @State private var startDate = Date()
-    @State private var elapsed: Double = 0
+    @State private var frameReveal: CGFloat = 0
+    @State private var detailOpacity: Double = 0
+    @State private var wordmarkOpacity: Double = 0
     @State private var didComplete = false
-
-    private let cloudPoints: [SIMD3<Float>]
-    private let meshEdges: [(Int, Int)]
-
-    init(onFinished: @escaping () -> Void) {
-        self.onFinished = onFinished
-
-        // Deterministic Fibonacci sphere + plinth ring for clean 3D LiDAR point cloud geometry
-        var pts: [SIMD3<Float>] = []
-        let sphereCount = 220
-        let goldenAngle = Float.pi * (3.0 - sqrt(5.0))
-        for i in 0..<sphereCount {
-            let y = 1.0 - (Float(i) / Float(sphereCount - 1)) * 2.0
-            let r = sqrt(max(0, 1.0 - y * y))
-            let theta = goldenAngle * Float(i)
-            let radial = 0.72 + 0.08 * sin(theta * 3.0) * cos(y * 3.0)
-            pts.append(SIMD3<Float>(cos(theta) * r * radial, y * radial, sin(theta) * r * radial))
-        }
-        // Concentric floor reference rings
-        for ringIdx in 1...2 {
-            let rr: Float = ringIdx == 1 ? 1.05 : 1.38
-            let count = ringIdx == 1 ? 48 : 64
-            for k in 0..<count {
-                let a = (Float(k) / Float(count)) * Float.pi * 2.0
-                pts.append(SIMD3<Float>(cos(a) * rr, -0.88, sin(a) * rr))
-            }
-        }
-        self.cloudPoints = pts
-
-        var edges: [(Int, Int)] = []
-        for i in 0..<sphereCount {
-            for j in (i + 1)..<sphereCount {
-                if simd_distance(pts[i], pts[j]) < 0.29 {
-                    edges.append((i, j))
-                }
-            }
-        }
-        self.meshEdges = edges
-    }
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            GalleryTheme.canvas.ignoresSafeArea()
 
-            TimelineView(.animation) { timeline in
-                let t = timeline.date.timeIntervalSince(startDate)
-                splashCanvas(time: t)
-            }
-
-            VStack(spacing: 10) {
+            VStack(spacing: 30) {
                 Spacer()
 
-                VStack(spacing: 6) {
-                    Text("LUMASCAN")
-                        .font(.system(size: 30, weight: .bold, design: .monospaced))
-                        .tracking(6)
-                        .foregroundStyle(.white)
-                        .opacity(min(1.0, elapsed / 0.6))
+                // Gallery Triptych Reveal
+                ZStack {
+                    // Subtle architectural hanging level line
+                    Rectangle()
+                        .fill(GalleryTheme.hairline.opacity(0.85))
+                        .frame(width: 248, height: 1)
+                        .scaleEffect(x: max(0.05, frameReveal), y: 1)
+                        .opacity(detailOpacity)
 
-                    Text("3D LIDAR RECONSTRUCTION")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .tracking(2.5)
-                        .foregroundStyle(.white.opacity(0.55))
-                        .opacity(min(1.0, max(0, (elapsed - 0.35) / 0.6)))
-                }
+                    HStack(alignment: .center, spacing: 14) {
+                        // Left Gallery Frame
+                        sideFrame
+                            .scaleEffect(0.92 + 0.08 * frameReveal)
+                            .opacity(Double(frameReveal))
 
-                telemetryStrip
-                    .padding(.top, 10)
-                    .padding(.bottom, 54)
-            }
-        }
-        .task {
-            startDate = Date()
-            while !didComplete && elapsed < 3.4 {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                elapsed = Date().timeIntervalSince(startDate)
-            }
-            if !didComplete {
-                didComplete = true
-                onFinished()
-            }
-        }
-        .onTapGesture {
-            if elapsed > 1.2 && !didComplete {
-                didComplete = true
-                onFinished()
-            }
-        }
-    }
+                        // Center Hero Frame + Above Dimension Bracket
+                        VStack(spacing: 8) {
+                            dimensionBracket(label: "16\" × 20\"")
+                                .opacity(detailOpacity)
 
-    private func splashCanvas(time t: Double) -> some View {
-        Canvas { context, size in
-            let cx = size.width / 2
-            let cy = size.height * 0.43
-            let scale = min(size.width, size.height) * 0.25
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(GalleryTheme.surface)
+                                    .frame(width: 88, height: 114)
+                                    .shadow(color: GalleryTheme.ink.opacity(0.08), radius: 10, y: 4)
 
-            let angleY = Float(t) * 0.75
-            let angleX: Float = 0.28
-            let cosY = cos(angleY), sinY = sin(angleY)
-            let cosX = cos(angleX), sinX = sin(angleX)
+                                RoundedRectangle(cornerRadius: 2)
+                                    .stroke(GalleryTheme.ink, lineWidth: 2.0)
+                                    .frame(width: 88, height: 114)
 
-            // Laser sweep travels vertically from y = -1.1 to +1.1 during 0.0 -> 2.1s
-            let sweepProgress = Float(min(1.0, max(0.0, t / 2.1)))
-            let sweepY: Float = -1.15 + sweepProgress * 2.35
-            let meshFade = Double(min(1.0, max(0.0, (t - 1.25) / 1.1)))
+                                // Warm matte + terracotta abstract artwork
+                                Rectangle()
+                                    .fill(GalleryTheme.surfaceMuted)
+                                    .frame(width: 72, height: 96)
 
-            var projected: [(pt: CGPoint, z: Float, worldY: Float)] = []
-            projected.reserveCapacity(cloudPoints.count)
+                                LinearGradient(
+                                    colors: [
+                                        GalleryTheme.accent,
+                                        GalleryTheme.accent.opacity(0.72),
+                                        GalleryTheme.sage.opacity(0.65)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                .frame(width: 54, height: 74)
+                                .scaleEffect(y: max(0.05, CGFloat(detailOpacity)))
+                                .opacity(detailOpacity)
+                            }
+                            .scaleEffect(0.90 + 0.10 * frameReveal)
+                            .opacity(Double(frameReveal))
 
-            for p in cloudPoints {
-                // Rotate Y then X
-                let rx = p.x * cosY + p.z * sinY
-                let rz = -p.x * sinY + p.z * cosY
-                let ry = p.y * cosX - rz * sinX
-                let rz2 = p.y * sinX + rz * cosX
+                            Color.clear.frame(height: 12)
+                        }
 
-                let perspective = Float(scale) / (2.7 - rz2)
-                let sx = cx + CGFloat(rx * perspective)
-                let sy = cy - CGFloat(ry * perspective)
-                projected.append((CGPoint(x: sx, y: sy), rz2, p.y))
-            }
+                        // Spacing Gap Tick + Right Gallery Frame
+                        HStack(spacing: 6) {
+                            gapIndicator(label: "3\"")
+                                .opacity(detailOpacity)
+                                .offset(x: -10)
 
-            // Draw triangulated wireframe mesh emerging behind the laser sweep
-            if meshFade > 0.01 {
-                var wire = Path()
-                for (a, b) in meshEdges {
-                    let midY = (cloudPoints[a].y + cloudPoints[b].y) * 0.5
-                    if midY <= sweepY + 0.08 {
-                        wire.move(to: projected[a].pt)
-                        wire.addLine(to: projected[b].pt)
+                            sideFrame
+                                .scaleEffect(0.92 + 0.08 * frameReveal)
+                                .opacity(Double(frameReveal))
+                        }
+                        .padding(.leading, -10)
                     }
                 }
-                context.stroke(
-                    wire,
-                    with: .color(Color(red: 0.22, green: 0.78, blue: 0.96).opacity(0.24 * meshFade)),
-                    lineWidth: 0.75
-                )
-            }
 
-            // Horizontal LiDAR laser beam plane
-            if sweepProgress < 0.99 {
-                let beamScreenY = cy - CGFloat(sweepY * Float(scale) / 2.7)
-                var beam = Path()
-                beam.move(to: CGPoint(x: cx - CGFloat(scale) * 1.4, y: beamScreenY))
-                beam.addLine(to: CGPoint(x: cx + CGFloat(scale) * 1.4, y: beamScreenY))
-                context.stroke(beam, with: .color(Color(red: 0.98, green: 0.72, blue: 0.18).opacity(0.65)), lineWidth: 1.5)
-            }
+                // Editorial Serif Title & Subtitle (Strictly 2-Font System)
+                VStack(spacing: 6) {
+                    Text("Wallwright")
+                        .font(GalleryTheme.title(34, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
 
-            // Draw projected 3D points colored by laser sweep progress
-            for item in projected {
-                let distToBeam = abs(item.worldY - sweepY)
-                let depthNorm = Double(min(1.0, max(0.2, (item.z + 1.4) / 2.8)))
-                let color: Color
-                let dotR: CGFloat
-
-                if distToBeam < 0.14 && sweepProgress < 0.98 {
-                    color = Color(red: 0.98, green: 0.76, blue: 0.22)
-                    dotR = 2.6
-                } else if item.worldY <= sweepY {
-                    color = Color.white.opacity(0.85 * depthNorm)
-                    dotR = 1.9
-                } else {
-                    color = Color(red: 0.14, green: 0.45, blue: 0.96).opacity(0.32 * depthNorm)
-                    dotR = 1.5
+                    Text("Wall Art & True-Scale Measure")
+                        .font(GalleryTheme.body(13, weight: .medium))
+                        .foregroundStyle(GalleryTheme.inkSecondary)
                 }
+                .opacity(wordmarkOpacity)
 
-                let rect = CGRect(x: item.pt.x - dotR, y: item.pt.y - dotR, width: dotR * 2, height: dotR * 2)
-                context.fill(Path(ellipseIn: rect), with: .color(color))
+                Spacer()
+            }
+            .padding(.horizontal, 24)
+        }
+        .task {
+            withAnimation(.easeOut(duration: 0.55)) {
+                frameReveal = 1.0
+            }
+            withAnimation(.easeOut(duration: 0.45).delay(0.22)) {
+                detailOpacity = 1.0
+            }
+            withAnimation(.easeOut(duration: 0.45).delay(0.38)) {
+                wordmarkOpacity = 1.0
+            }
+            try? await Task.sleep(nanoseconds: 1_650_000_000)
+            finishIfNeeded()
+        }
+        .onTapGesture {
+            if wordmarkOpacity > 0.35 {
+                finishIfNeeded()
             }
         }
     }
 
-    private var telemetryStrip: some View {
-        let pct = Int(min(100.0, (elapsed / 2.8) * 100.0))
-        let ptsCount = Int(min(42_800.0, (elapsed / 2.7) * 42_800.0))
+    private var sideFrame: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(GalleryTheme.surface)
+                .frame(width: 56, height: 74)
+                .shadow(color: GalleryTheme.ink.opacity(0.05), radius: 6, y: 2)
 
-        return HStack(spacing: 12) {
-            Circle()
-                .fill(pct >= 100 ? Color.green : Color(red: 0.96, green: 0.72, blue: 0.18))
-                .frame(width: 6, height: 6)
-            Text("VOXELS \(ptsCount)")
-                .frame(width: 112, alignment: .leading)
-            Text("·")
-            Text(pct >= 100 ? "LIDAR READY" : "CALIBRATING \(pct)%")
-                .frame(width: 118, alignment: .leading)
+            RoundedRectangle(cornerRadius: 2)
+                .stroke(GalleryTheme.ink.opacity(0.78), lineWidth: 1.4)
+                .frame(width: 56, height: 74)
+
+            Rectangle()
+                .fill(GalleryTheme.surfaceMuted)
+                .frame(width: 40, height: 56)
+                .overlay {
+                    Rectangle()
+                        .stroke(GalleryTheme.hairline, lineWidth: 0.8)
+                }
         }
-        .font(.system(size: 10, weight: .bold, design: .monospaced))
-        .foregroundStyle(.white.opacity(0.68))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(Color(red: 0.08, green: 0.08, blue: 0.09))
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.5))
+    }
+
+    private func dimensionBracket(label: String) -> some View {
+        VStack(spacing: 3) {
+            Text(label)
+                .font(GalleryTheme.metric(11, weight: .bold))
+                .foregroundStyle(GalleryTheme.accent)
+
+            HStack(spacing: 0) {
+                Rectangle().fill(GalleryTheme.accent).frame(width: 1, height: 5)
+                Rectangle().fill(GalleryTheme.accent).frame(height: 1)
+                Rectangle().fill(GalleryTheme.accent).frame(width: 1, height: 5)
+            }
+            .frame(width: 86)
+        }
+    }
+
+    private func gapIndicator(label: String) -> some View {
+        Text(label)
+            .font(GalleryTheme.metric(10, weight: .semibold))
+            .foregroundStyle(GalleryTheme.inkSecondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(GalleryTheme.surface)
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(GalleryTheme.hairline, lineWidth: 0.8))
+    }
+
+    private func finishIfNeeded() {
+        guard !didComplete else { return }
+        didComplete = true
+        onFinished()
     }
 }

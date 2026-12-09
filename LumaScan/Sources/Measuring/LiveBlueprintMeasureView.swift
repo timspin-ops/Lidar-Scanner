@@ -8,33 +8,39 @@ struct LiveBlueprintMeasureView: View {
     let onClose: () -> Void
 
     var body: some View {
-        ZStack {
-            BlueprintMeasureARViewRepresentable(manager: manager)
-                .ignoresSafeArea()
+        GeometryReader { geo in
+            ZStack {
+                BlueprintMeasureARViewRepresentable(manager: manager)
+                    .ignoresSafeArea()
+                    .onAppear { manager.updateViewportSize(geo.size) }
+                    .onChange(of: geo.size) { _, newSize in
+                        manager.updateViewportSize(newSize)
+                    }
 
-            // Subtle blueprint engineering grid when in 3D Blueprint Night Mode
-            if manager.viewStyle == .nightBlueprint {
-                blueprintGridBackground
-                    .allowsHitTesting(false)
-            }
-
-            // Live CAD bounding boxes, dimension leader lines, corner angles & laser tape pins
-            cadOverlayCanvas
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-
-            VStack(spacing: 10) {
-                topHUD
-                statusBannerStrip
-                if let stairs = manager.stairMeasurement {
-                    staircasePill(stairs)
+                // Subtle blueprint engineering grid when in 3D Blueprint Night Mode
+                if manager.viewStyle == .nightBlueprint {
+                    blueprintGridBackground
+                        .allowsHitTesting(false)
                 }
-                Spacer()
-                bottomMeasurementConsole
+
+                // Live CAD bounding boxes, dimension leader lines, corner angles & laser tape pins
+                cadOverlayCanvas
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
+                VStack(spacing: 10) {
+                    topHUD
+                    statusBannerStrip
+                    if let stairs = manager.stairMeasurement {
+                        staircasePill(stairs)
+                    }
+                    Spacer()
+                    bottomMeasurementConsole
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 16)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 16)
         }
         .preferredColorScheme(.dark)
         .onAppear { manager.start() }
@@ -430,7 +436,7 @@ struct LiveBlueprintMeasureView: View {
             : String(format: "%.1f°", angleDegrees)
         let resolved = context.resolve(
             Text(degText)
-                .font(.system(size: 11, weight: .black, design: .monospaced))
+                .font(GalleryTheme.metric(11, weight: .bold))
                 .foregroundColor(.white)
         )
         context.draw(resolved, at: labelPt)
@@ -446,7 +452,7 @@ struct LiveBlueprintMeasureView: View {
     ) {
         let resolved = context.resolve(
             Text(text)
-                .font(.system(size: fontSize, weight: .black, design: .monospaced))
+                .font(GalleryTheme.metric(fontSize, weight: .bold))
                 .foregroundColor(textColor)
         )
         let textSize = resolved.measure(in: CGSize(width: 420, height: 60))
@@ -467,10 +473,10 @@ struct LiveBlueprintMeasureView: View {
     // MARK: - Top HUD Controls
 
     private var topHUD: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button(action: onClose) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(GalleryTheme.body(13, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 34, height: 34)
                     .background(Color.black.opacity(0.75))
@@ -484,18 +490,35 @@ struct LiveBlueprintMeasureView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 205)
+            .frame(maxWidth: 175)
 
             Spacer()
+
+            Button {
+                manager.realignToLiveCamera()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(GalleryTheme.body(11, weight: .bold))
+                    Text("Re-align")
+                        .font(GalleryTheme.body(11, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .frame(height: 32)
+                .background(GalleryTheme.accent.opacity(0.92))
+                .clipShape(Capsule())
+            }
+            .accessibilityLabel("Re-align model to live camera")
 
             Button {
                 manager.unit = (manager.unit == .metric) ? .imperial : .metric
             } label: {
                 Text(manager.unit.shortLabel)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(GalleryTheme.body(11, weight: .bold))
                     .foregroundStyle(.black)
                     .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
+                    .frame(height: 32)
                     .background(Color.cyan)
                     .clipShape(Capsule())
             }
@@ -504,7 +527,7 @@ struct LiveBlueprintMeasureView: View {
                 manager.isFrozen.toggle()
             } label: {
                 Image(systemName: manager.isFrozen ? "play.fill" : "pause.fill")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(GalleryTheme.body(12, weight: .bold))
                     .foregroundStyle(manager.isFrozen ? .black : .white)
                     .frame(width: 34, height: 34)
                     .background(manager.isFrozen ? Color(red: 0.98, green: 0.74, blue: 0.20) : Color.black.opacity(0.75))
@@ -519,14 +542,14 @@ struct LiveBlueprintMeasureView: View {
             Circle()
                 .fill(manager.isFrozen ? Color.orange : (manager.targetMeasurement != nil ? Color.cyan : Color.green))
                 .frame(width: 6, height: 6)
-            Text(manager.isFrozen ? "FROZEN · LOCKED ON SCREEN" : manager.trackingMessage.uppercased())
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.9))
+            Text(manager.isFrozen ? "Frozen · Locked on screen" : manager.trackingMessage)
+                .font(GalleryTheme.body(11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Color.black.opacity(0.74))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.76))
         .clipShape(Capsule())
     }
 
@@ -534,10 +557,10 @@ struct LiveBlueprintMeasureView: View {
         let u = manager.unit
         return HStack(spacing: 8) {
             Image(systemName: "stairs")
-                .font(.system(size: 11, weight: .bold))
+                .font(GalleryTheme.body(11, weight: .bold))
                 .foregroundStyle(.mint)
-            Text("STAIRS \(s.stepCount) STEPS · RISER \(u.formatLength(s.avgRiserMeters)) · TREAD \(u.formatLength(s.avgTreadMeters)) · \(u.formatAngle(s.slopeAngleDeg))")
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
+            Text("Stairs \(s.stepCount) steps · Riser \(u.formatLength(s.avgRiserMeters)) · Tread \(u.formatLength(s.avgTreadMeters)) · \(u.formatAngle(s.slopeAngleDeg))")
+                .font(GalleryTheme.metric(11, weight: .semibold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
         }
@@ -571,22 +594,22 @@ struct LiveBlueprintMeasureView: View {
             if !manager.pinnedPoints.isEmpty || !manager.lockedFeatures.isEmpty {
                 HStack(spacing: 10) {
                     if !manager.lockedFeatures.isEmpty {
-                        Text("LOCKED: \(manager.lockedFeatures.count)")
-                            .font(.system(size: 11, weight: .black, design: .monospaced))
+                        Text("Locked: \(manager.lockedFeatures.count)")
+                            .font(GalleryTheme.metric(11, weight: .bold))
                             .foregroundStyle(.mint)
                     }
                     if !manager.pinnedPoints.isEmpty {
-                        Text("PINS: \(manager.pinnedPoints.count)")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        Text("Pins: \(manager.pinnedPoints.count)")
+                            .font(GalleryTheme.metric(11, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.75))
 
-                        Text("TOTAL: \(u.formatLength(p.totalLengthMeters))")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        Text("Total: \(u.formatLength(p.totalLengthMeters))")
+                            .font(GalleryTheme.metric(11, weight: .semibold))
                             .foregroundStyle(.yellow)
 
                         if let polyArea = p.polygonAreaSqMeters {
-                            Text("AREA: \(u.formatArea(polyArea))")
-                                .font(.system(size: 11, weight: .black, design: .monospaced))
+                            Text("Area: \(u.formatArea(polyArea))")
+                                .font(GalleryTheme.metric(11, weight: .bold))
                                 .foregroundStyle(.mint)
                         }
                     }
@@ -595,7 +618,7 @@ struct LiveBlueprintMeasureView: View {
                         Button("Clear Locks") {
                             manager.clearLockedFeatures()
                         }
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .font(GalleryTheme.body(11, weight: .semibold))
                         .foregroundStyle(.orange)
                     }
                 }
@@ -635,7 +658,7 @@ struct LiveBlueprintMeasureView: View {
                         manager.toggleClosePolygon()
                     } label: {
                         Text(manager.closePolygon ? "Open Loop" : "Close Area")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(GalleryTheme.body(12, weight: .semibold))
                             .foregroundStyle(manager.closePolygon ? .black : .mint)
                             .padding(.horizontal, 12)
                             .frame(height: 42)
@@ -681,11 +704,11 @@ struct LiveBlueprintMeasureView: View {
     private func metricCell(title: String, value: String, accent: Color) -> some View {
         VStack(spacing: 3) {
             Text(title)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(GalleryTheme.body(10, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.65))
                 .lineLimit(1)
             Text(value)
-                .font(.system(size: 14, weight: .black, design: .monospaced))
+                .font(GalleryTheme.metric(14, weight: .bold))
                 .foregroundStyle(accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)

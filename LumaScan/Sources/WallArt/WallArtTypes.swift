@@ -135,6 +135,99 @@ struct ArtworkGapMeasurement: Identifiable, Sendable {
     let midScreen: SIMD2<Float>
 }
 
+enum GalleryWallLayoutTemplate: String, CaseIterable, Identifiable, Sendable {
+    case triptych = "Triptych (3)"
+    case grid2x2 = "2×2 Grid (4)"
+    case heroFlanked = "Center + 2 Sides"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .triptych: return "Three 11×14\" frames spaced 2.5\" apart"
+        case .grid2x2: return "Four 10×12\" frames in a balanced grid"
+        case .heroFlanked: return "Large 16×20\" centerpiece with two 8×10\" sides"
+        }
+    }
+
+    /// Relative `(dx, dy)` center offsets and `(width, height)` sizes in meters.
+    func slotDefinitions() -> [(dx: Float, dy: Float, width: Float, height: Float)] {
+        let mPerIn: Float = 0.0254
+        switch self {
+        case .triptych:
+            let w: Float = 11 * mPerIn
+            let h: Float = 14 * mPerIn
+            let gap: Float = 2.5 * mPerIn
+            let step = w + gap
+            return [
+                (dx: -step, dy: 0, width: w, height: h),
+                (dx: 0, dy: 0, width: w, height: h),
+                (dx: step, dy: 0, width: w, height: h)
+            ]
+        case .grid2x2:
+            let w: Float = 10 * mPerIn
+            let h: Float = 12 * mPerIn
+            let gap: Float = 2.5 * mPerIn
+            let hx = (w + gap) * 0.5
+            let hy = (h + gap) * 0.5
+            return [
+                (dx: -hx, dy: hy, width: w, height: h),
+                (dx: hx, dy: hy, width: w, height: h),
+                (dx: -hx, dy: -hy, width: w, height: h),
+                (dx: hx, dy: -hy, width: w, height: h)
+            ]
+        case .heroFlanked:
+            let bigW: Float = 16 * mPerIn
+            let bigH: Float = 20 * mPerIn
+            let smallW: Float = 8 * mPerIn
+            let smallH: Float = 10 * mPerIn
+            let gap: Float = 3.0 * mPerIn
+            let sideX = bigW * 0.5 + gap + smallW * 0.5
+            return [
+                (dx: -sideX, dy: 0, width: smallW, height: smallH),
+                (dx: 0, dy: 0, width: bigW, height: bigH),
+                (dx: sideX, dy: 0, width: smallW, height: smallH)
+            ]
+        }
+    }
+}
+
+enum ArtHangingHardware: String, CaseIterable, Identifiable, Sendable {
+    case sawtooth = "Sawtooth"
+    case wire = "Picture Wire"
+    case dRings = "2 D-Rings"
+
+    var id: String { rawValue }
+
+    var defaultDropMeters: Float {
+        switch self {
+        case .sawtooth: return 0.0381 // 1.5" down from top edge
+        case .wire: return 0.0762     // 3.0" down under taut wire peak
+        case .dRings: return 0.0508   // 2.0" down on each side
+        }
+    }
+
+    var nailCount: Int {
+        self == .dRings ? 2 : 1
+    }
+
+    var helperNote: String {
+        switch self {
+        case .sawtooth: return "Single centered nail behind top rail."
+        case .wire: return "Pull wire tight with finger and measure down from top of frame."
+        case .dRings: return "Two level nails inset from the left & right edges."
+        }
+    }
+}
+
+struct NailGuideMetrics: Sendable, Equatable {
+    let dropFromTopMeters: Float
+    let nailHeightFromFloorMeters: Float?
+    let nailCount: Int
+    let dualNailSpacingMeters: Float?
+    let normalizedYFractionFromTop: Float
+}
+
 enum StandardCanvasSize: String, CaseIterable, Identifiable, Sendable {
     case matchDetected = "Match"
     case size6x8 = "6×8\""

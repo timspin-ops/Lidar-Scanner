@@ -58,7 +58,7 @@ enum WallArtAnalyzer {
         return (t.isFinite && t > 0.18 && t < 8.0) ? t : nil
     }
 
-    // MARK: - Wall Plane Fitting (LiDAR Depth + Vertical ARPlaneAnchor Fusion)
+    // MARK: - Wall Plane Fitting (LiDAR Depth + ARPlaneAnchor + Non-LiDAR Visual Feature Fusion)
 
     static func fitWallPlane(
         depths: [Float],
@@ -70,11 +70,10 @@ enum WallArtAnalyzer {
         fyNorm: Float,
         cxNorm: Float,
         cyNorm: Float,
-        cameraTransform: simd_float4x4
+        cameraTransform: simd_float4x4,
+        featurePoints: [SIMD3<Float>] = []
     ) -> (point: SIMD3<Float>, normal: SIMD3<Float>)? {
-        guard width >= 4, height >= 4, depths.count >= width * height, rectCornersNorm.count == 4 else {
-            return nil
-        }
+        guard rectCornersNorm.count == 4 else { return nil }
 
         let xs = rectCornersNorm.map(\.x)
         let ys = rectCornersNorm.map(\.y)
@@ -93,30 +92,27 @@ enum WallArtAnalyzer {
         }
 
         var samples: [DepthSample] = []
-        samples.reserveCapacity(25)
-
-        for iy in 0..<5 {
-            let fracY = 0.15 + 0.70 * (Float(iy) / 4.0)
-            let ny = minY + (maxY - minY) * fracY
-            let gy = min(height - 1, max(0, Int((ny * Float(height)).rounded(.down))))
-            for ix in 0..<5 {
-                let fracX = 0.15 + 0.70 * (Float(ix) / 4.0)
-                let nx = minX + (maxX - minX) * fracX
-                let gx = min(width - 1, max(0, Int((nx * Float(width)).rounded(.down))))
-                let d = depths[gy * width + gx]
-                guard d.isFinite && d > 0.20 && d < 6.0 else { continue }
-                let wp = unprojectPortraitNormalized(
-                    nx: nx, ny: ny, depthMeters: d,
-                    fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm,
-                    cameraTransform: cameraTransform
-                )
-                samples.append(DepthSample(nx: nx, ny: ny, depth: d, world: wp))
+        if width >= 4, height >= 4, depths.count >= width * height {
+            samples.reserveCapacity(25)
+            for iy in 0..<5 {
+                let fracY = 0.15 + 0.70 * (Float(iy) / 4.0)
+                let ny = minY + (maxY - minY) * fracY
+                let gy = min(height - 1, max(0, Int((ny * Float(height)).rounded(.down))))
+                for ix in 0..<5 {
+                    let fracX = 0.15 + 0.70 * (Float(ix) / 4.0)
+                    let nx = minX + (maxX - minX) * fracX
+                    let gx = min(width - 1, max(0, Int((nx * Float(width)).rounded(.down))))
+                    let d = depths[gy * width + gx]
+                    guard d.isFinite && d > 0.20 && d < 6.0 else { continue }
+                    let wp = unprojectPortraitNormalized(
+                        nx: nx, ny: ny, depthMeters: d,
+                        fxNorm: fxNorm, fyNorm: fyNorm, cxNorm: cxNorm, cyNorm: cyNorm,
+                        cameraTransform: cameraTransform
+                    )
+                    samples.append(DepthSample(nx: nx, ny: ny, depth: d, world: wp))
+                }
             }
         }
-
-        guard !samples.isEmpty else { return nil }
-        let sortedDepths = samples.map(\.depth).sorted()
-        let zMed = sortedDepths[sortedDepths.count / 2]
 
         let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
         let camForward = -SIMD3<Float>(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
@@ -126,8 +122,12 @@ enum WallArtAnalyzer {
             cameraTransform: cameraTransform
         )
 
-        // 1. Prefer an ARKit vertical plane if it cleanly aligns with the median LiDAR depth behind the artwork
-        var bestPlaneHit: (distDiff: Float, point: SIMD3<Float>, normal: SIMD3<Float>)?
+        let sortedDepths = samples.map(\.depth).sorted()
+        let zMedOptional: Float? = sortedDepths.isEmpty ? nil : sortedDepths[sortedDepths.count / 2]
+
+        // 1. Prefer an ARKit vertical plane (with LiDAR depth consistency check if LiDAR samples are present,
+        //    or direct vertical plane raycast on standard non-LiDAR iPhones)
+        var bestPlaneHit: (score: Float, point: SIMD3<Float>, normal: SIMD3<Float>)?
         for p in planes {
             guard abs(p.normal.y) < 0.45 else { continue }
             guard let t = intersectRayWithPlane(
@@ -135,64 +135,101 @@ enum WallArtAnalyzer {
                 rayDir: centerRay,
                 planePoint: p.center,
                 planeNormal: p.normal
-            ) else { continue }
+            ), t >= 0.35 && t <= 6.0 else { continue }
 
             let hitWorld = camPos + centerRay * t
             let local = p.transform.inverse * SIMD4<Float>(hitWorld.x, hitWorld.y, hitWorld.z, 1.0)
-            let halfW = max(0.20, p.extent.x * 0.65)
-            let halfH = max(0.20, p.extent.y * 0.65)
+            let halfW = max(0.35, p.extent.x * 0.70)
+            let halfH = max(0.35, p.extent.y * 0.70)
             guard abs(local.x) <= halfW && abs(local.z) <= halfH else { continue }
 
-            let diff = abs(t - zMed)
-            guard diff < 0.22 else { continue }
+            let score: Float
+            if let zMed = zMedOptional {
+                let diff = abs(t - zMed)
+                guard diff < 0.22 else { continue }
+                score = diff
+            } else {
+                score = t
+            }
 
             var n = simd_normalize(p.normal)
             if simd_dot(n, -centerRay) < 0 { n = -n }
-            if bestPlaneHit == nil || diff < bestPlaneHit!.distDiff {
-                bestPlaneHit = (diff, hitWorld, n)
+            if bestPlaneHit == nil || score < bestPlaneHit!.score {
+                bestPlaneHit = (score, hitWorld, n)
             }
         }
         if let hit = bestPlaneHit {
             return (hit.point, hit.normal)
         }
 
-        // 2. Fallback: Fit 3D plane directly from inlier LiDAR depth samples across the artwork region
-        let inliers = samples.filter { abs($0.depth - zMed) < 0.16 }
-        let usable = inliers.count >= 3 ? inliers : samples
+        // 2. LiDAR depth-sample plane fit
+        if let zMed = zMedOptional {
+            let inliers = samples.filter { abs($0.depth - zMed) < 0.16 }
+            let usable = inliers.count >= 3 ? inliers : samples
 
-        var centroid = SIMD3<Float>.zero
-        for s in usable { centroid += s.world }
-        centroid /= Float(usable.count)
+            var centroid = SIMD3<Float>.zero
+            for s in usable { centroid += s.world }
+            centroid /= Float(usable.count)
 
-        let leftPts = usable.filter { $0.nx < cxRect }
-        let rightPts = usable.filter { $0.nx >= cxRect }
-        let topPts = usable.filter { $0.ny < cyRect }
-        let botPts = usable.filter { $0.ny >= cyRect }
+            let leftPts = usable.filter { $0.nx < cxRect }
+            let rightPts = usable.filter { $0.nx >= cxRect }
+            let topPts = usable.filter { $0.ny < cyRect }
+            let botPts = usable.filter { $0.ny >= cyRect }
 
-        var fittedNormal = -camForward
-        if !leftPts.isEmpty && !rightPts.isEmpty && !topPts.isEmpty && !botPts.isEmpty {
-            let lMean = leftPts.reduce(SIMD3<Float>.zero) { $0 + $1.world } / Float(leftPts.count)
-            let rMean = rightPts.reduce(SIMD3<Float>.zero) { $0 + $1.world } / Float(rightPts.count)
-            let tMean = topPts.reduce(SIMD3<Float>.zero) { $0 + $1.world } / Float(topPts.count)
-            let bMean = botPts.reduce(SIMD3<Float>.zero) { $0 + $1.world } / Float(botPts.count)
+            var fittedNormal = -camForward
+            if !leftPts.isEmpty && !rightPts.isEmpty && !topPts.isEmpty && !botPts.isEmpty {
+                let lMean = leftPts.reduce(SIMD3<Float>.zero) { $0 + $1.world } / Float(leftPts.count)
+                let rMean = rightPts.reduce(SIMD3<Float>.zero) { $0 + $1.world } / Float(rightPts.count)
+                let tMean = topPts.reduce(SIMD3<Float>.zero) { $0 + $1.world } / Float(topPts.count)
+                let bMean = botPts.reduce(SIMD3<Float>.zero) { $0 + $1.world } / Float(botPts.count)
 
-            let vH = rMean - lMean
-            let vV = tMean - bMean
-            let cross = simd_cross(vH, vV)
-            if simd_length_squared(cross) > 1e-8 {
-                fittedNormal = simd_normalize(cross)
-                if simd_dot(fittedNormal, -centerRay) < 0 {
-                    fittedNormal = -fittedNormal
+                let vH = rMean - lMean
+                let vV = tMean - bMean
+                let cross = simd_cross(vH, vV)
+                if simd_length_squared(cross) > 1e-8 {
+                    fittedNormal = simd_normalize(cross)
+                    if simd_dot(fittedNormal, -centerRay) < 0 {
+                        fittedNormal = -fittedNormal
+                    }
                 }
+            }
+
+            if abs(fittedNormal.y) > 0.80 {
+                return nil
+            }
+            return (centroid, fittedNormal)
+        }
+
+        // 3. Non-LiDAR visual feature point cone fallback when ARPlaneAnchor isn't ready yet
+        if !featurePoints.isEmpty {
+            var coneDepths: [Float] = []
+            for fp in featurePoints {
+                let v = fp - camPos
+                let dist = simd_length(v)
+                guard dist > 0.35 && dist < 5.5 else { continue }
+                let dir = v / dist
+                let forwardProj = simd_dot(v, camForward)
+                guard forwardProj > 0.35 else { continue }
+                // Within ~0.16 rad cone (~9 deg) of rectangle center ray
+                if simd_dot(dir, centerRay) > 0.985 {
+                    coneDepths.append(dist)
+                }
+            }
+            if coneDepths.count >= 4 {
+                coneDepths.sort()
+                let med = coneDepths[coneDepths.count / 2]
+                var wallNorm = -camForward
+                wallNorm.y = 0
+                if simd_length_squared(wallNorm) > 1e-4 {
+                    wallNorm = simd_normalize(wallNorm)
+                } else {
+                    wallNorm = -camForward
+                }
+                return (camPos + centerRay * med, wallNorm)
             }
         }
 
-        // Reject floor/ceiling horizontal planes so flat floors aren't mislabeled as hanging wall art
-        if abs(fittedNormal.y) > 0.80 {
-            return nil
-        }
-
-        return (centroid, fittedNormal)
+        return nil
     }
 
     // MARK: - Multi-Artwork Measurement & Nested Frame Deduplication
@@ -210,7 +247,8 @@ enum WallArtAnalyzer {
         cameraTransform: simd_float4x4 = matrix_identity_float4x4,
         timestamp: TimeInterval = 0,
         minDimensionMeters: Float = 0.1016,
-        dismissedCenters: [SIMD3<Float>] = []
+        dismissedCenters: [SIMD3<Float>] = [],
+        featurePoints: [SIMD3<Float>] = []
     ) -> [DetectedArtwork] {
         guard !rects.isEmpty else { return [] }
 
@@ -230,7 +268,8 @@ enum WallArtAnalyzer {
                 fyNorm: fyNorm,
                 cxNorm: cxNorm,
                 cyNorm: cyNorm,
-                cameraTransform: cameraTransform
+                cameraTransform: cameraTransform,
+                featurePoints: featurePoints
             ) else { continue }
 
             // Strictly vertical walls only — prevents floors, desks, and baseboards from showing up as hanging art

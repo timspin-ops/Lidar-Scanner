@@ -429,4 +429,101 @@ final class WallArtTests: XCTestCase {
             .filter { $0.pathExtension.lowercased() == "jpg" }
         XCTAssertEqual(jpgFiles.count, 1)
     }
+
+    func testNonLiDARFallbackUsesVerticalARPlaneAnchorAndLayoutTemplates() {
+        let wallDepth: Float = 1.80
+        var planeTransform = matrix_identity_float4x4
+        planeTransform.columns.3 = SIMD4<Float>(0, 0, -wallDepth, 1)
+        let verticalWall = MeasuredPlaneInput(
+            id: UUID(),
+            center: SIMD3<Float>(0, 0, -wallDepth),
+            normal: SIMD3<Float>(0, 0, 1),
+            extent: SIMD2<Float>(3.0, 2.5),
+            classification: MeshSemanticClass.wall.rawValue,
+            transform: planeTransform
+        )
+
+        // 16 x 20 in painting on vertical plane with EMPTY LiDAR depth grid (`depths: []`)
+        let wM: Float = 0.4064
+        let hM: Float = 0.5080
+        let rect = VisionRectInput(
+            topLeft: projectCameraPointToPortraitNorm(SIMD3<Float>(-hM * 0.5, -wM * 0.5, -wallDepth)),
+            topRight: projectCameraPointToPortraitNorm(SIMD3<Float>(-hM * 0.5, wM * 0.5, -wallDepth)),
+            bottomRight: projectCameraPointToPortraitNorm(SIMD3<Float>(hM * 0.5, wM * 0.5, -wallDepth)),
+            bottomLeft: projectCameraPointToPortraitNorm(SIMD3<Float>(hM * 0.5, -wM * 0.5, -wallDepth)),
+            confidence: 0.94
+        )
+
+        let measured = WallArtAnalyzer.measureVisionRectangles(
+            rects: [rect],
+            depths: [],
+            width: 0,
+            height: 0,
+            planes: [verticalWall],
+            timestamp: 1.0
+        )
+
+        XCTAssertEqual(measured.count, 1)
+        XCTAssertEqual(measured[0].widthMeters, wM, accuracy: 0.015)
+        XCTAssertEqual(measured[0].heightMeters, hM, accuracy: 0.015)
+
+        // Layout template slot validation
+        let triptych = GalleryWallLayoutTemplate.triptych.slotDefinitions()
+        XCTAssertEqual(triptych.count, 3)
+        XCTAssertEqual(GalleryWallLayoutTemplate.grid2x2.slotDefinitions().count, 4)
+        XCTAssertEqual(GalleryWallLayoutTemplate.heroFlanked.slotDefinitions().count, 3)
+        XCTAssertGreaterThan(triptych[2].dx, triptych[1].dx)
+        XCTAssertLessThan(triptych[0].dx, triptych[1].dx)
+    }
+
+    func testNailGuideHardwareDropAndDualDRingSpacing() {
+        let art = DetectedArtwork(
+            id: UUID(),
+            indexLabel: "ART 1",
+            worldCenter: SIMD3<Float>(0, 1.45, -1.8), // center 1.45m above floorY = 0
+            worldNormal: SIMD3<Float>(0, 0, 1),
+            worldCorners: [],
+            screenCorners: [],
+            widthMeters: 0.40,
+            heightMeters: 0.50, // top edge is at 1.45 + 0.25 = 1.70m above floor
+            areaSqMeters: 0.20,
+            distanceMeters: 1.8,
+            confidence: 0.95,
+            lastSeenTimestamp: 1.0
+        )
+
+        // Sawtooth: 0.04m below 1.70m top -> nail height = 1.66m
+        let sawtooth = WallArtStudioManager.computeNailGuideMetrics(
+            for: art,
+            hardware: .sawtooth,
+            requestedDropMeters: 0.04,
+            floorY: 0.0
+        )
+        XCTAssertEqual(sawtooth.nailCount, 1)
+        XCTAssertNil(sawtooth.dualNailSpacingMeters)
+        XCTAssertEqual(sawtooth.nailHeightFromFloorMeters ?? 0, 1.66, accuracy: 0.002)
+        XCTAssertEqual(sawtooth.normalizedYFractionFromTop, 0.08, accuracy: 0.002)
+
+        // Picture wire: 0.10m drop -> nail height = 1.60m
+        let wire = WallArtStudioManager.computeNailGuideMetrics(
+            for: art,
+            hardware: .wire,
+            requestedDropMeters: 0.10,
+            floorY: 0.0
+        )
+        XCTAssertEqual(wire.nailCount, 1)
+        XCTAssertEqual(wire.nailHeightFromFloorMeters ?? 0, 1.60, accuracy: 0.002)
+
+        // 2 D-Rings: 2 nails inset cleanly across 0.40m frame width
+        let dRings = WallArtStudioManager.computeNailGuideMetrics(
+            for: art,
+            hardware: .dRings,
+            requestedDropMeters: 0.05,
+            floorY: 0.0
+        )
+        XCTAssertEqual(dRings.nailCount, 2)
+        XCTAssertNotNil(dRings.dualNailSpacingMeters)
+        XCTAssertEqual(dRings.dualNailSpacingMeters ?? 0, 0.29, accuracy: 0.02)
+        XCTAssertEqual(dRings.nailHeightFromFloorMeters ?? 0, 1.65, accuracy: 0.002)
+    }
 }

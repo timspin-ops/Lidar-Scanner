@@ -14,6 +14,7 @@ struct RootView: View {
     @State private var activeSession: ActiveCaptureSession?
     @State private var showLiveMeasure = false
     @State private var showWallArt = false
+    @State private var showGalleryRooms = false
     @State private var showSplash = true
 
     var body: some View {
@@ -34,6 +35,9 @@ struct RootView: View {
                     },
                     onOpenWallArt: {
                         showWallArt = true
+                    },
+                    onOpenGalleryRooms: {
+                        showGalleryRooms = true
                     }
                 )
                 .navigationDestination(item: $selectedScan) { meta in
@@ -63,6 +67,11 @@ struct RootView: View {
             .fullScreenCover(isPresented: $showWallArt) {
                 WallArtStudioView {
                     showWallArt = false
+                }
+            }
+            .fullScreenCover(isPresented: $showGalleryRooms) {
+                GallerySpacesHubView {
+                    showGalleryRooms = false
                 }
             }
 

@@ -16,6 +16,11 @@ private final class WallArtBridge: @unchecked Sendable {
     var dismissedCenters: [SIMD3<Float>] = []
     var latestPlanes: [UUID: MeasuredPlaneInput] = [:]
     var latestDepthGrid: [Float] = []
+    var latestFeaturePoints: [SIMD3<Float>] = []
+    var floorHeightY: Float? = nil
+    var latestLightIntensity: Float = 1000
+    var latestLightTemp: Float = 6500
+    var latestRollDeg: Float = 0
     var latestCameraTransform = matrix_identity_float4x4
     var latestIntrinsics: (fx: Float, fy: Float, cx: Float, cy: Float) = (0.78, 1.04, 0.5, 0.5)
     var trackedArtworks: [DetectedArtwork] = []
@@ -26,6 +31,7 @@ private struct VisionWorkPacket: @unchecked Sendable {
     let pixelBuffer: CVPixelBuffer
     let camera: ARCamera
     let depthGrid: [Float]
+    let featurePoints: [SIMD3<Float>]
     let planes: [MeasuredPlaneInput]
     let intrinsics: (fx: Float, fy: Float, cx: Float, cy: Float)
     let cameraTransform: simd_float4x4
@@ -39,6 +45,13 @@ private struct VisionWorkPacket: @unchecked Sendable {
 final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var unit: ArtMeasurementUnit = .inches
     @Published var showMeasurements: Bool = true
+    @Published var showHangGuide: Bool = false
+    @Published var hangingHardware: ArtHangingHardware = .sawtooth {
+        didSet {
+            nailDropFromTopMeters = hangingHardware.defaultDropMeters
+        }
+    }
+    @Published var nailDropFromTopMeters: Float = ArtHangingHardware.sawtooth.defaultDropMeters
     @Published var labelPlacement: ArtLabelPlacement = .outside
     @Published var countFilter: ArtCountFilter = .auto {
         didSet {
@@ -70,11 +83,31 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
     @Published private(set) var trackingMessage: String = "Point camera at a wall with framed art"
     @Published private(set) var statusBannerMessage: String?
     @Published private(set) var lastCapturedPhoto: UIImage?
+    @Published private(set) var beforeWallPhoto: UIImage?
+    @Published private(set) var levelRollDegrees: Float = 0
+    @Published private(set) var floorHeightY: Float? = nil
+
+    var isPhoneLevel: Bool {
+        abs(levelRollDegrees) <= 1.5
+    }
 
     static let maxTrayPhotos = 5
     static let maxActivePlacedArt = 5
 
     private let groupStore = WallArtGroupStore()
+    private let ambientLightNode = SCNNode()
+    private lazy var softShadowTexture: UIImage = {
+        let size = CGSize(width: 256, height: 256)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            cg.clear(CGRect(origin: .zero, size: size))
+            let inner = CGRect(x: 28, y: 28, width: size.width - 56, height: size.height - 56)
+            cg.setShadow(offset: CGSize(width: 0, height: 8), blur: 20, color: UIColor.black.withAlphaComponent(0.65).cgColor)
+            UIColor.black.withAlphaComponent(0.70).setFill()
+            UIBezierPath(roundedRect: inner, cornerRadius: 6).fill()
+        }
+    }()
 
     let isLiDARSupported: Bool = {
         #if !targetEnvironment(simulator)
@@ -135,6 +168,12 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
     func attachSceneView(_ view: ARSCNView) {
         self.scnView = view
         if artRootNode.parent == nil {
+            let light = SCNLight()
+            light.type = .ambient
+            light.intensity = 1000
+            light.temperature = 6500
+            ambientLightNode.light = light
+            artRootNode.addChildNode(ambientLightNode)
             view.scene.rootNode.addChildNode(artRootNode)
         }
         for art in artworks where art.hasReplacementArt {
@@ -164,9 +203,12 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
         }
-        config.planeDetection = [.vertical]
+        config.planeDetection = [.vertical, .horizontal]
         config.environmentTexturing = .automatic
         arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
+        trackingMessage = isLiDARSupported
+            ? "Aim at framed art or tap Pin"
+            : "Move phone gently side-to-side to lock wall"
         #else
         trackingMessage = "Preview Mode — drag photos onto frames or tap Pin"
         seedSimulatorPreview()
@@ -414,6 +456,27 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
+    func moveArtworkLive(_ sourceID: UUID, to normalizedPoint: SIMD2<Float>) {
+        guard let srcIdx = artworks.firstIndex(where: { $0.id == sourceID }) else { return }
+        let hit = wallHit(at: normalizedPoint)
+        let w = artworks[srcIdx].displayWidthMeters
+        let h = artworks[srcIdx].displayHeightMeters
+        let worldCorners = recomputeWorldCorners(around: hit.point, normal: hit.normal, width: w, height: h)
+        let screenCorners = projectWorldCorners(worldCorners, fallbackCenterNorm: normalizedPoint, width: w, height: h)
+
+        artworks[srcIdx].worldCenter = hit.point
+        artworks[srcIdx].worldNormal = hit.normal
+        artworks[srcIdx].worldCorners = worldCorners
+        artworks[srcIdx].screenCorners = screenCorners
+        artworks[srcIdx].isLocked = true
+        artworks[srcIdx].isPinnedByUser = true
+        syncBridgeArtworks()
+
+        if let img = replacementImages[sourceID] {
+            rebuildArtNode(for: artworks[srcIdx], image: img)
+        }
+    }
+
     func handleArtworkDragDrop(sourceID: UUID, to normalizedPoint: SIMD2<Float>) {
         guard let srcIdx = artworks.firstIndex(where: { $0.id == sourceID }) else { return }
 
@@ -615,13 +678,71 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         replacementImages[id]
     }
 
+    nonisolated static func computeNailGuideMetrics(
+        for art: DetectedArtwork,
+        hardware: ArtHangingHardware,
+        requestedDropMeters: Float,
+        floorY: Float?
+    ) -> NailGuideMetrics {
+        let h = max(0.06, art.displayHeightMeters)
+        let w = max(0.06, art.displayWidthMeters)
+        let clampedDrop = min(max(0.01, requestedDropMeters), h * 0.45)
+        let frac = min(0.45, max(0.03, clampedDrop / h))
+
+        let nailFloorH: Float?
+        if let fY = floorY {
+            let topY = (art.worldCenter.y - fY) + h * 0.5
+            let candidate = topY - clampedDrop
+            nailFloorH = (candidate > 0.20 && candidate < 3.60) ? candidate : nil
+        } else {
+            nailFloorH = nil
+        }
+
+        let dualSpacing: Float?
+        if hardware == .dRings {
+            let insetPerSide = min(0.055, w * 0.14)
+            dualSpacing = max(0.05, w - insetPerSide * 2.0)
+        } else {
+            dualSpacing = nil
+        }
+
+        return NailGuideMetrics(
+            dropFromTopMeters: clampedDrop,
+            nailHeightFromFloorMeters: nailFloorH,
+            nailCount: hardware.nailCount,
+            dualNailSpacingMeters: dualSpacing,
+            normalizedYFractionFromTop: frac
+        )
+    }
+
+    func nailGuideMetrics(for art: DetectedArtwork) -> NailGuideMetrics {
+        Self.computeNailGuideMetrics(
+            for: art,
+            hardware: hangingHardware,
+            requestedDropMeters: nailDropFromTopMeters,
+            floorY: floorHeightY
+        )
+    }
+
     func wallSizeSummaryText() -> String {
         guard !artworks.isEmpty else { return "No artworks detected on wall." }
         var lines = ["Wallwright Wall Art Measurements"]
         for art in artworks {
             let dim = unit.formatDimensions(width: art.displayWidthMeters, height: art.displayHeightMeters)
             let tag = art.hasReplacementArt ? " (Virtual Photo)" : (art.isPinnedByUser ? " (Pinned)" : "")
-            lines.append("• \(art.indexLabel): \(dim)\(tag)")
+            if showHangGuide {
+                let g = nailGuideMetrics(for: art)
+                var nailNote = "\(hangingHardware.rawValue), \(unit.formatLength(g.dropFromTopMeters)) from top"
+                if let span = g.dualNailSpacingMeters {
+                    nailNote += ", \(unit.formatLength(span)) apart"
+                }
+                if let fh = g.nailHeightFromFloorMeters {
+                    nailNote += ", \(unit.formatLength(fh)) up from floor"
+                }
+                lines.append("• \(art.indexLabel): \(dim)\(tag) · Nail: \(nailNote)")
+            } else {
+                lines.append("• \(art.indexLabel): \(dim)\(tag)")
+            }
         }
         if !neighborGaps.isEmpty {
             let gapStrs = neighborGaps.map { unit.formatLength($0.gapMeters) }
@@ -763,6 +884,156 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
                 )
             }
         }
+    }
+
+    func heightAboveFloorMeters(for art: DetectedArtwork) -> Float? {
+        guard let floorY = floorHeightY else { return nil }
+        let h = art.worldCenter.y - floorY
+        return (h > 0.20 && h < 3.60) ? h : nil
+    }
+
+    func captureBeforePhotoManually() {
+        let hadNodes = !artNodes.isEmpty
+        if hadNodes {
+            for (_, node) in artNodes { node.isHidden = true }
+        }
+        beforeWallPhoto = scnView?.snapshot()
+        if hadNodes {
+            for (_, node) in artNodes { node.isHidden = false }
+        }
+        showTransientBanner("Before photo updated")
+    }
+
+    func captureBeforeAfterCollage() -> UIImage? {
+        guard let before = beforeWallPhoto, let after = captureCompositeWallPhoto() else {
+            return captureCompositeWallPhoto()
+        }
+        let sideW: CGFloat = 540
+        let aspect = max(1.2, after.size.height / max(1.0, after.size.width))
+        let sideH = (sideW * aspect).rounded()
+        let pad: CGFloat = 24
+        let headerH: CGFloat = 58
+        let footerH: CGFloat = 44
+        let canvasW = sideW * 2 + pad * 3
+        let canvasH = headerH + sideH + footerH + pad
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: canvasW, height: canvasH))
+        return renderer.image { _ in
+            UIColor(red: 0.965, green: 0.957, blue: 0.937, alpha: 1.0).setFill()
+            UIBezierPath(rect: CGRect(x: 0, y: 0, width: canvasW, height: canvasH)).fill()
+
+            let ink = UIColor(red: 0.090, green: 0.086, blue: 0.078, alpha: 1.0)
+            let muted = UIColor(red: 0.369, green: 0.353, blue: 0.322, alpha: 1.0)
+            let labelAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 16, weight: .semibold),
+                .foregroundColor: ink
+            ]
+
+            let leftRect = CGRect(x: pad, y: headerH, width: sideW, height: sideH)
+            let rightRect = CGRect(x: pad * 2 + sideW, y: headerH, width: sideW, height: sideH)
+
+            ("BEFORE" as NSString).draw(at: CGPoint(x: leftRect.minX, y: 24), withAttributes: labelAttrs)
+            ("AFTER" as NSString).draw(at: CGPoint(x: rightRect.minX, y: 24), withAttributes: labelAttrs)
+
+            before.draw(in: leftRect)
+            after.draw(in: rightRect)
+
+            let footerAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 15, weight: .medium),
+                .foregroundColor: muted
+            ]
+            ("Wallwright · True-Scale Wall Art Studio" as NSString).draw(
+                at: CGPoint(x: pad, y: headerH + sideH + 14),
+                withAttributes: footerAttrs
+            )
+        }
+    }
+
+    func applyWallLayoutTemplate(_ template: GalleryWallLayoutTemplate) {
+        if beforeWallPhoto == nil && artNodes.isEmpty {
+            beforeWallPhoto = scnView?.snapshot()
+        }
+
+        // Remove existing pinned/replaced pieces to place clean template
+        for (_, node) in artNodes { node.removeFromParentNode() }
+        artNodes.removeAll()
+        replacementImages.removeAll()
+        artworks.removeAll()
+
+        let hit = wallHit(at: SIMD2<Float>(0.5, 0.45))
+        let normal = simd_normalize(hit.normal)
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        var right = simd_cross(worldUp, normal)
+        if simd_length_squared(right) < 1e-6 {
+            right = SIMD3<Float>(1, 0, 0)
+        } else {
+            right = simd_normalize(right)
+        }
+        let up = simd_normalize(simd_cross(normal, right))
+
+        bridge.lock.lock()
+        let camT = bridge.latestCameraTransform
+        bridge.lock.unlock()
+        let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+
+        let slots = template.slotDefinitions()
+        let photos = activeGroup.photos
+        var created: [DetectedArtwork] = []
+
+        for (i, slot) in slots.enumerated() {
+            let centerWorld = hit.point + right * slot.dx + up * slot.dy
+            let worldCorners = recomputeWorldCorners(
+                around: centerWorld,
+                normal: normal,
+                width: slot.width,
+                height: slot.height
+            )
+            let fallbackScreenCenter = SIMD2<Float>(
+                max(0.14, min(0.86, 0.5 + slot.dx * 0.45)),
+                max(0.18, min(0.75, 0.45 - slot.dy * 0.45))
+            )
+            let screenCorners = projectWorldCorners(
+                worldCorners,
+                fallbackCenterNorm: fallbackScreenCenter,
+                width: slot.width,
+                height: slot.height
+            )
+            let assignedPhoto = (i < photos.count) ? photos[i] : nil
+            let newID = UUID()
+            let art = DetectedArtwork(
+                id: newID,
+                indexLabel: "ART \(i + 1)",
+                worldCenter: centerWorld,
+                worldNormal: normal,
+                worldCorners: worldCorners,
+                screenCorners: screenCorners,
+                widthMeters: slot.width,
+                heightMeters: slot.height,
+                areaSqMeters: slot.width * slot.height,
+                distanceMeters: max(0.35, simd_length(centerWorld - camPos)),
+                confidence: 1.0,
+                lastSeenTimestamp: CACurrentMediaTime(),
+                isLocked: true,
+                hasReplacementArt: assignedPhoto != nil,
+                isPinnedByUser: true,
+                assignedTrayPhotoID: assignedPhoto?.id,
+                frameStyle: .galleryBlack,
+                sizePreset: .matchDetected,
+                scaleMultiplier: 1.0
+            )
+            created.append(art)
+            if let img = assignedPhoto?.image {
+                replacementImages[newID] = img
+                rebuildArtNode(for: art, image: img)
+            }
+        }
+
+        artworks = created
+        relabelArtworksLeftToRight()
+        selectedArtworkID = artworks.first?.id
+        syncBridgeArtworks()
+        showTransientBanner("\(template.rawValue) layout placed")
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
     private func showTransientBanner(_ message: String, durationSeconds: Double = 2.2) {
@@ -927,7 +1198,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         width: Float,
         height: Float
     ) -> [SIMD2<Float>] {
-        if isLiDARSupported {
+        if arSession.currentFrame != nil {
             return cornersWorld.map { projectToNormalized($0) }
         }
         let hwNorm = max(0.06, min(0.24, width * 0.42))
@@ -966,6 +1237,9 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
     // MARK: - SceneKit Virtual Replacement Art Node Builder
 
     private func rebuildArtNode(for artwork: DetectedArtwork, image: UIImage) {
+        if beforeWallPhoto == nil && artNodes.isEmpty {
+            beforeWallPhoto = scnView?.snapshot()
+        }
         artNodes[artwork.id]?.removeFromParentNode()
 
         let w = CGFloat(max(Float(0.06), artwork.displayWidthMeters))
@@ -988,6 +1262,18 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         let pos = artwork.worldCenter + normal * 0.005
         xform.columns.3 = SIMD4<Float>(pos.x, pos.y, pos.z, 1)
         container.simdTransform = xform
+
+        // Realistic soft drop shadow cast onto the real wall behind the artwork
+        let shadowPlane = SCNPlane(width: w + CGFloat(0.055), height: h + CGFloat(0.055))
+        let shadowMat = SCNMaterial()
+        shadowMat.diffuse.contents = softShadowTexture
+        shadowMat.lightingModel = .constant
+        shadowMat.writesToDepthBuffer = false
+        shadowMat.transparency = 0.55
+        shadowPlane.materials = [shadowMat]
+        let shadowNode = SCNNode(geometry: shadowPlane)
+        shadowNode.simdPosition = SIMD3<Float>(0.008, -0.012, 0.001)
+        container.addChildNode(shadowNode)
 
         switch artwork.frameStyle {
         case .frameless:
@@ -1206,10 +1492,19 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
 
     nonisolated private func handleAnchorsChanged(_ anchors: [ARAnchor]) {
         var newPlanes: [MeasuredPlaneInput] = []
+        var detectedFloorY: Float?
+
         for a in anchors {
             if let plane = a as? ARPlaneAnchor {
                 let c4 = plane.transform * SIMD4<Float>(plane.center.x, plane.center.y, plane.center.z, 1.0)
                 let norm = simd_normalize(SIMD3<Float>(plane.transform.columns.1.x, plane.transform.columns.1.y, plane.transform.columns.1.z))
+                if abs(norm.y) > 0.75 {
+                    // Horizontal plane — track lowest floor plane for Nail Height readout
+                    if c4.y < 0.2 {
+                        detectedFloorY = min(detectedFloorY ?? c4.y, c4.y)
+                    }
+                    continue
+                }
                 newPlanes.append(
                     MeasuredPlaneInput(
                         id: plane.identifier,
@@ -1222,10 +1517,21 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
                 )
             }
         }
-        guard !newPlanes.isEmpty else { return }
+
+        guard !newPlanes.isEmpty || detectedFloorY != nil else { return }
         bridge.lock.lock()
         for p in newPlanes { bridge.latestPlanes[p.id] = p }
+        if let fY = detectedFloorY {
+            bridge.floorHeightY = min(bridge.floorHeightY ?? fY, fY)
+        }
+        let syncedFloor = bridge.floorHeightY
         bridge.lock.unlock()
+
+        if let syncedFloor {
+            Task { @MainActor [weak self] in
+                self?.floorHeightY = syncedFloor
+            }
+        }
     }
 
     nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -1238,6 +1544,13 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         let cxNorm = res.width > 0 ? Float(intr.columns.2.x) / Float(res.width) : 0.5
         let cyNorm = res.height > 0 ? Float(intr.columns.2.y) / Float(res.height) : 0.5
 
+        // Portrait screen-right vector in world space -> roll degrees (0° when upright & level)
+        let screenRight = -SIMD3<Float>(camT.columns.1.x, camT.columns.1.y, camT.columns.1.z)
+        let rollDeg = asinf(max(-1.0, min(1.0, screenRight.y))) * (180.0 / Float.pi)
+        let lightIntensity = Float(frame.lightEstimate?.ambientIntensity ?? 1000)
+        let lightTemp = Float(frame.lightEstimate?.ambientColorTemperature ?? 6500)
+        let sampledFeatures: [SIMD3<Float>] = frame.rawFeaturePoints.map { Array($0.points.prefix(400)) } ?? []
+
         bridge.lock.lock()
         let frozen = bridge.isFrozen
         let vpSize = bridge.viewportSize
@@ -1245,6 +1558,13 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         let dismissed = bridge.dismissedCenters
         bridge.latestCameraTransform = camT
         bridge.latestIntrinsics = (fxNorm, fyNorm, cxNorm, cyNorm)
+        bridge.latestRollDeg = rollDeg
+        bridge.latestLightIntensity = lightIntensity
+        bridge.latestLightTemp = lightTemp
+        if !sampledFeatures.isEmpty {
+            bridge.latestFeaturePoints = sampledFeatures
+        }
+        let featureSnapshot = bridge.latestFeaturePoints
 
         // 1. Re-project tracked 3D wall corners every frame for rock-solid overlay sync
         var reprojected = bridge.trackedArtworks
@@ -1270,25 +1590,30 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         let planes = Array(bridge.latestPlanes.values)
         bridge.lock.unlock()
 
-        if hasTracked {
-            Task { @MainActor [weak self] in
-                self?.applyScreenCornerUpdates(projectedSnapshot)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.levelRollDegrees = rollDeg
+            if let light = self.ambientLightNode.light {
+                light.intensity = CGFloat(max(250, min(1800, lightIntensity)))
+                light.temperature = CGFloat(max(2500, min(9000, lightTemp)))
+            }
+            if hasTracked {
+                self.applyScreenCornerUpdates(projectedSnapshot)
             }
         }
 
         guard shouldRunVision else { return }
 
-        guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth else {
-            bridge.lock.lock()
-            bridge.isVisionBusy = false
-            bridge.lock.unlock()
-            return
+        // Extract LiDAR depth if available, otherwise proceed cleanly with standard ARKit planes & feature points
+        let depthGrid: [Float]
+        if let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
+            depthGrid = extractPortraitDepthGrid(
+                from: depthData.depthMap,
+                confidenceBuffer: depthData.confidenceMap
+            )
+        } else {
+            depthGrid = []
         }
-
-        let depthGrid = extractPortraitDepthGrid(
-            from: depthData.depthMap,
-            confidenceBuffer: depthData.confidenceMap
-        )
 
         bridge.lock.lock()
         bridge.latestDepthGrid = depthGrid
@@ -1298,6 +1623,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             pixelBuffer: frame.capturedImage,
             camera: cam,
             depthGrid: depthGrid,
+            featurePoints: featureSnapshot,
             planes: planes,
             intrinsics: (fxNorm, fyNorm, cxNorm, cyNorm),
             cameraTransform: camT,
@@ -1370,7 +1696,8 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             cameraTransform: packet.cameraTransform,
             timestamp: packet.timestamp,
             minDimensionMeters: minDim,
-            dismissedCenters: packet.dismissedCenters
+            dismissedCenters: packet.dismissedCenters,
+            featurePoints: packet.featurePoints
         )
 
         let maxCount: Int? = (packet.countFilter == .auto) ? nil : packet.countFilter.rawValue

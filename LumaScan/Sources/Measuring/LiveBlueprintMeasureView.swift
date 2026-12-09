@@ -6,6 +6,7 @@ import UIKit
 struct LiveBlueprintMeasureView: View {
     @StateObject private var manager = LiveBlueprintMeasureManager()
     let onClose: () -> Void
+    @State private var draggingPinID: UUID? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -27,6 +28,39 @@ struct LiveBlueprintMeasureView: View {
                 cadOverlayCanvas
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
+
+                // Drag dropped laser pins anywhere on screen to refine measurements live
+                if !manager.pinnedPoints.isEmpty {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 4)
+                                .onChanged { value in
+                                    let w = max(CGFloat(1.0), geo.size.width)
+                                    let h = max(CGFloat(1.0), geo.size.height)
+                                    if draggingPinID == nil {
+                                        let startNorm = SIMD2<Float>(
+                                            max(0, min(1, Float(value.startLocation.x / w))),
+                                            max(0, min(1, Float(value.startLocation.y / h)))
+                                        )
+                                        draggingPinID = manager.pinID(near: startNorm)
+                                        if draggingPinID != nil {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        }
+                                    }
+                                    if let pinID = draggingPinID {
+                                        let curNorm = SIMD2<Float>(
+                                            max(0.02, min(0.98, Float(value.location.x / w))),
+                                            max(0.05, min(0.92, Float(value.location.y / h)))
+                                        )
+                                        manager.movePin(pinID, to: curNorm)
+                                    }
+                                }
+                                .onEnded { _ in
+                                    draggingPinID = nil
+                                }
+                        )
+                }
 
                 VStack(spacing: 10) {
                     topHUD
@@ -229,10 +263,25 @@ struct LiveBlueprintMeasureView: View {
                 )
             }
 
-            for pt in pinScreenPts.compactMap({ $0 }) {
-                let r: CGFloat = 7
-                context.fill(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)), with: .color(.cyan))
-                context.stroke(Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)), with: .color(.white), lineWidth: 1.8)
+            for (pin, sp) in zip(manager.pinnedPoints, pinScreenPts) {
+                guard let pt = sp else { continue }
+                let isDraggingThis = (pin.id == draggingPinID)
+                let r: CGFloat = isDraggingThis ? 10 : 7
+                if isDraggingThis {
+                    context.fill(
+                        Path(ellipseIn: CGRect(x: pt.x - 16, y: pt.y - 16, width: 32, height: 32)),
+                        with: .color(GalleryTheme.accent.opacity(0.28))
+                    )
+                }
+                context.fill(
+                    Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)),
+                    with: .color(isDraggingThis ? GalleryTheme.accent : .cyan)
+                )
+                context.stroke(
+                    Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)),
+                    with: .color(.white),
+                    lineWidth: isDraggingThis ? 2.4 : 1.8
+                )
             }
 
             // 5. Center Precision Laser Crosshair

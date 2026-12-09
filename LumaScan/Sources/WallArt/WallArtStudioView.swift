@@ -56,11 +56,14 @@ struct WallArtStudioView: View {
                                     }
                                 }
 
-                                if draggingArtworkID != nil {
+                                if let srcID = draggingArtworkID {
                                     dragPoint = value.location
                                     let curNorm = normalizedPoint(value.location, in: geo.size)
                                     let hovered = manager.artworkID(at: curNorm)
                                     dragHoverTargetID = (hovered == draggingArtworkID) ? nil : hovered
+                                    if dragHoverTargetID == nil {
+                                        manager.moveArtworkLive(srcID, to: curNorm)
+                                    }
                                 }
                             }
                             .onEnded { value in
@@ -79,8 +82,8 @@ struct WallArtStudioView: View {
                             }
                     )
 
-                // Floating drag ghost thumbnail while dragging from tray or between wall slots
-                if let pt = dragPoint {
+                // Floating drag ghost thumbnail while dragging from tray or swapping over another frame
+                if let pt = dragPoint, (draggingTrayPhoto != nil || dragHoverTargetID != nil) {
                     dragGhostView
                         .position(pt)
                         .allowsHitTesting(false)
@@ -277,6 +280,109 @@ struct WallArtStudioView: View {
                 context.fill(box, with: .color(GalleryTheme.accent.opacity(0.14)))
                 context.stroke(box, with: .color(GalleryTheme.accent), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
             }
+
+            // Nail Point & Level Guide (honors Sawtooth / Wire / 2 D-Rings top-edge drop offset)
+            if manager.showHangGuide {
+                for art in manager.artworks where art.screenCorners.count == 4 {
+                    let tl = CGPoint(x: CGFloat(art.screenCorners[0].x) * size.width, y: CGFloat(art.screenCorners[0].y) * size.height)
+                    let tr = CGPoint(x: CGFloat(art.screenCorners[1].x) * size.width, y: CGFloat(art.screenCorners[1].y) * size.height)
+                    let br = CGPoint(x: CGFloat(art.screenCorners[2].x) * size.width, y: CGFloat(art.screenCorners[2].y) * size.height)
+                    let bl = CGPoint(x: CGFloat(art.screenCorners[3].x) * size.width, y: CGFloat(art.screenCorners[3].y) * size.height)
+
+                    let guide = manager.nailGuideMetrics(for: art)
+                    let f = CGFloat(guide.normalizedYFractionFromTop)
+                    let leftHook = CGPoint(x: tl.x + (bl.x - tl.x) * f, y: tl.y + (bl.y - tl.y) * f)
+                    let rightHook = CGPoint(x: tr.x + (br.x - tr.x) * f, y: tr.y + (br.y - tr.y) * f)
+                    let botMid = CGPoint(x: 0.5 * (bl.x + br.x), y: 0.5 * (bl.y + br.y))
+
+                    let nailPts: [CGPoint]
+                    if guide.nailCount == 2 {
+                        let insetFrac: CGFloat = CGFloat(min(0.20, max(0.08, 0.055 / max(0.10, art.displayWidthMeters))))
+                        let n1 = CGPoint(
+                            x: leftHook.x + (rightHook.x - leftHook.x) * insetFrac,
+                            y: leftHook.y + (rightHook.y - leftHook.y) * insetFrac
+                        )
+                        let n2 = CGPoint(
+                            x: leftHook.x + (rightHook.x - leftHook.x) * (1.0 - insetFrac),
+                            y: leftHook.y + (rightHook.y - leftHook.y) * (1.0 - insetFrac)
+                        )
+                        var spanLine = Path()
+                        spanLine.move(to: n1)
+                        spanLine.addLine(to: n2)
+                        context.stroke(spanLine, with: .color(GalleryTheme.accent.opacity(0.8)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                        nailPts = [n1, n2]
+                    } else {
+                        nailPts = [CGPoint(x: 0.5 * (leftHook.x + rightHook.x), y: 0.5 * (leftHook.y + rightHook.y))]
+                    }
+
+                    for nPt in nailPts {
+                        var cross = Path()
+                        cross.move(to: CGPoint(x: nPt.x - 7, y: nPt.y))
+                        cross.addLine(to: CGPoint(x: nPt.x + 7, y: nPt.y))
+                        cross.move(to: CGPoint(x: nPt.x, y: nPt.y - 7))
+                        cross.addLine(to: CGPoint(x: nPt.x, y: nPt.y + 7))
+                        context.stroke(cross, with: .color(GalleryTheme.accent), lineWidth: 2.0)
+
+                        context.fill(
+                            Path(ellipseIn: CGRect(x: nPt.x - 3, y: nPt.y - 3, width: 6, height: 6)),
+                            with: .color(.white)
+                        )
+                    }
+
+                    let nailSummary: String
+                    if let fh = guide.nailHeightFromFloorMeters {
+                        if let span = guide.dualNailSpacingMeters {
+                            nailSummary = "2 Nails \(u.formatLength(fh)) up · \(u.formatLength(span)) apart"
+                        } else {
+                            nailSummary = "Nail \(u.formatLength(fh)) up · \(u.formatLength(guide.dropFromTopMeters)) down"
+                        }
+                    } else {
+                        if let span = guide.dualNailSpacingMeters {
+                            nailSummary = "\(u.formatLength(guide.dropFromTopMeters)) down · \(u.formatLength(span)) apart"
+                        } else {
+                            nailSummary = "Nail \(u.formatLength(guide.dropFromTopMeters)) below top"
+                        }
+                    }
+
+                    let txt = context.resolve(
+                        Text(nailSummary)
+                            .font(GalleryTheme.metric(10, weight: .semibold))
+                            .foregroundColor(GalleryTheme.ink)
+                    )
+                    let mSize = txt.measure(in: CGSize(width: 240, height: 22))
+                    let labelPt = CGPoint(x: max(90, min(size.width - 90, botMid.x)), y: min(size.height - 190, botMid.y + 15))
+                    let rect = CGRect(x: labelPt.x - (mSize.width + 12) * 0.5, y: labelPt.y - 10, width: mSize.width + 12, height: 20)
+                    let pill = Path(roundedRect: rect, cornerRadius: 10)
+                    context.fill(pill, with: .color(GalleryTheme.hudFill))
+                    context.stroke(pill, with: .color(GalleryTheme.hudBorder), lineWidth: 0.8)
+                    context.draw(txt, at: labelPt)
+                }
+
+                // Spirit level bar near top center
+                let lvlCenter = CGPoint(x: size.width * 0.5, y: 112)
+                let rollRad = CGFloat(manager.levelRollDegrees * (Float.pi / 180.0))
+                let barHalf: CGFloat = 54
+                let dx = cos(rollRad) * barHalf
+                let dy = sin(rollRad) * barHalf
+                var bar = Path()
+                bar.move(to: CGPoint(x: lvlCenter.x - dx, y: lvlCenter.y - dy))
+                bar.addLine(to: CGPoint(x: lvlCenter.x + dx, y: lvlCenter.y + dy))
+                let lvlColor: Color = manager.isPhoneLevel ? GalleryTheme.sage : GalleryTheme.accent
+                context.stroke(bar, with: .color(lvlColor), lineWidth: 2.5)
+
+                let lvlText = manager.isPhoneLevel
+                    ? "LEVEL"
+                    : String(format: "%.1f°", manager.levelRollDegrees)
+                let resLvl = context.resolve(
+                    Text(lvlText)
+                        .font(GalleryTheme.metric(10, weight: .bold))
+                        .foregroundColor(.white)
+                )
+                let lSize = resLvl.measure(in: CGSize(width: 80, height: 20))
+                let lRect = CGRect(x: lvlCenter.x - (lSize.width + 12) * 0.5, y: lvlCenter.y - 24, width: lSize.width + 12, height: 18)
+                context.fill(Path(roundedRect: lRect, cornerRadius: 9), with: .color(lvlColor))
+                context.draw(resLvl, at: CGPoint(x: lvlCenter.x, y: lvlCenter.y - 15))
+            }
         }
     }
 
@@ -428,6 +534,20 @@ struct WallArtStudioView: View {
                         .padding(.vertical, 3)
                         .background(.white)
                         .clipShape(Capsule())
+
+                        if manager.beforeWallPhoto != nil {
+                            Button("Before/After") {
+                                if let collage = manager.captureBeforeAfterCollage() {
+                                    shareImageItem = IdentifiableImage(image: collage)
+                                }
+                            }
+                            .font(GalleryTheme.body(12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(GalleryTheme.accent)
+                            .clipShape(Capsule())
+                        }
                     }
                 }
                 .padding(.horizontal, 14)
@@ -783,6 +903,44 @@ struct WallArtStudioView: View {
                     .padding(.vertical, 4)
 
                     Toggle("Show Measurements", isOn: $manager.showMeasurements)
+                    Toggle("Nail & Level Guide", isOn: $manager.showHangGuide)
+
+                    if manager.showHangGuide {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Artwork Fixing Type")
+                                .font(GalleryTheme.body(13, weight: .semibold))
+                            Picker("Artwork Fixing", selection: $manager.hangingHardware) {
+                                ForEach(ArtHangingHardware.allCases) { hw in
+                                    Text(hw.rawValue).tag(hw)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+
+                            HStack {
+                                Text("Drop Below Top Edge")
+                                    .font(GalleryTheme.body(13, weight: .medium))
+                                Spacer()
+                                Text(manager.unit.formatLength(manager.nailDropFromTopMeters))
+                                    .font(GalleryTheme.metric(13, weight: .bold))
+                                    .foregroundStyle(GalleryTheme.accent)
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(manager.nailDropFromTopMeters) },
+                                    set: { manager.nailDropFromTopMeters = Float($0) }
+                                ),
+                                in: 0.0127...0.2032,
+                                step: 0.00635
+                            )
+                            .tint(GalleryTheme.accent)
+
+                            Text(manager.hangingHardware.helperNote)
+                                .font(GalleryTheme.body(11, weight: .regular))
+                                .foregroundStyle(GalleryTheme.inkSecondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+
                     Toggle("Freeze Frame", isOn: $manager.isFrozen)
 
                     Picker("Units", selection: $manager.unit) {
@@ -864,6 +1022,32 @@ struct WallArtStudioView: View {
                 }
 
                 Section {
+                    ForEach(GalleryWallLayoutTemplate.allCases) { template in
+                        Button {
+                            manager.applyWallLayoutTemplate(template)
+                            showCustomizeSheet = false
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(template.rawValue)
+                                        .font(GalleryTheme.body(14, weight: .semibold))
+                                        .foregroundStyle(GalleryTheme.ink)
+                                    Text(template.subtitle)
+                                        .font(GalleryTheme.body(12, weight: .regular))
+                                        .foregroundStyle(GalleryTheme.inkSecondary)
+                                }
+                                Spacer()
+                                Image(systemName: "square.grid.2x2")
+                                    .foregroundStyle(GalleryTheme.accent)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("1-Tap Gallery Wall Layouts")
+                        .font(GalleryTheme.body(12, weight: .semibold))
+                }
+
+                Section {
                     ForEach(manager.groups) { group in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -916,6 +1100,25 @@ struct WallArtStudioView: View {
                         }
                     } label: {
                         Label("Share Wall Preview Image", systemImage: "square.and.arrow.up")
+                    }
+
+                    if manager.beforeWallPhoto != nil {
+                        Button {
+                            if let collage = manager.captureBeforeAfterCollage() {
+                                showCustomizeSheet = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    shareImageItem = IdentifiableImage(image: collage)
+                                }
+                            }
+                        } label: {
+                            Label("Share Before / After Collage", systemImage: "rectangle.split.2x1")
+                        }
+                    }
+
+                    Button {
+                        manager.captureBeforePhotoManually()
+                    } label: {
+                        Label("Retake Bare Wall 'Before' Shot", systemImage: "camera.viewfinder")
                     }
 
                     if manager.activeSwappedOrPinnedCount > 0 {

@@ -10,6 +10,9 @@ private final class MeasurePipelineBridge: @unchecked Sendable {
     var isFrozen = false
     var viewportSize = CGSize(width: 390, height: 844)
     var latestPlanes: [UUID: MeasuredPlaneInput] = [:]
+    var latestDepthGrid: [Float] = []
+    var latestCameraTransform = matrix_identity_float4x4
+    var latestIntrinsics: (fx: Float, fy: Float, cx: Float, cy: Float) = (0.78, 1.04, 0.5, 0.5)
     var lastAnalyzeTimestamp: TimeInterval = 0
     var latestCrosshairWorld: SIMD3<Float>?
     var latestCrosshairDist: Float?
@@ -209,7 +212,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         }
 
         let normCoords: SIMD2<Float> = {
-            if isLiDARSupported {
+            if arSession.currentFrame != nil {
                 return SIMD2<Float>(0.5, 0.5)
             } else {
                 return SIMD2<Float>(
@@ -222,6 +225,99 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         pinnedPoints.append(PinnedPoint(worldPosition: chosenWorld, screenPosition: normCoords))
         syncPinnedState()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func pinID(near normalizedPoint: SIMD2<Float>, maxRadius: Float = 0.085) -> UUID? {
+        var bestID: UUID?
+        var bestDist = maxRadius
+        for p in pinnedPoints {
+            guard let sp = p.screenPosition else { continue }
+            let d = hypotf(sp.x - normalizedPoint.x, sp.y - normalizedPoint.y)
+            if d <= bestDist {
+                bestDist = d
+                bestID = p.id
+            }
+        }
+        return bestID
+    }
+
+    func movePin(_ pinID: UUID, to normalizedPoint: SIMD2<Float>) {
+        guard let idx = pinnedPoints.firstIndex(where: { $0.id == pinID }) else { return }
+
+        guard arSession.currentFrame != nil else {
+            // Simulator preview fallback: move in Z = -1.5m reference plane
+            let x = (normalizedPoint.x - 0.5) / 0.4
+            let y = (0.5 - normalizedPoint.y) / 0.4
+            pinnedPoints[idx].worldPosition = SIMD3<Float>(x, y, -1.5)
+            pinnedPoints[idx].screenPosition = normalizedPoint
+            syncPinnedState()
+            return
+        }
+
+        bridge.lock.lock()
+        let grid = bridge.latestDepthGrid
+        let camT = bridge.latestCameraTransform
+        let intr = bridge.latestIntrinsics
+        let planes = Array(bridge.latestPlanes.values)
+        bridge.lock.unlock()
+
+        let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+        let ray = WallArtAnalyzer.rayDirectionPortraitNormalized(
+            nx: normalizedPoint.x,
+            ny: normalizedPoint.y,
+            fxNorm: intr.fx,
+            fyNorm: intr.fy,
+            cxNorm: intr.cx,
+            cyNorm: intr.cy,
+            cameraTransform: camT
+        )
+
+        var resolvedWorld: SIMD3<Float>?
+
+        // 1. Sample LiDAR depth at the dragged normalized screen point if valid
+        if grid.count >= gridWidth * gridHeight {
+            let gx = min(gridWidth - 1, max(0, Int((normalizedPoint.x * Float(gridWidth)).rounded(.down))))
+            let gy = min(gridHeight - 1, max(0, Int((normalizedPoint.y * Float(gridHeight)).rounded(.down))))
+            let d = grid[gy * gridWidth + gx]
+            if d.isFinite && d > 0.14 && d < 6.0 {
+                resolvedWorld = WallArtAnalyzer.unprojectPortraitNormalized(
+                    nx: normalizedPoint.x,
+                    ny: normalizedPoint.y,
+                    depthMeters: d,
+                    fxNorm: intr.fx,
+                    fyNorm: intr.fy,
+                    cxNorm: intr.cx,
+                    cyNorm: intr.cy,
+                    cameraTransform: camT
+                )
+            }
+        }
+
+        // 2. Raycast against detected ARKit planes (standard iPhones & plane-locked corners)
+        if resolvedWorld == nil {
+            var bestT: Float = 6.5
+            for p in planes {
+                if let t = WallArtAnalyzer.intersectRayWithPlane(
+                    rayOrigin: camPos,
+                    rayDir: ray,
+                    planePoint: p.center,
+                    planeNormal: p.normal
+                ), t < bestT {
+                    let hit = camPos + ray * t
+                    let local = p.transform.inverse * SIMD4<Float>(hit.x, hit.y, hit.z, 1.0)
+                    if abs(local.x) <= max(0.35, p.extent.x * 0.70) && abs(local.z) <= max(0.35, p.extent.y * 0.70) {
+                        bestT = t
+                        resolvedWorld = hit
+                    }
+                }
+            }
+        }
+
+        // 3. Preserve existing pin distance along the new ray as final smooth fallback
+        let existingDist = max(0.35, simd_length(pinnedPoints[idx].worldPosition - camPos))
+        pinnedPoints[idx].worldPosition = resolvedWorld ?? (camPos + ray * existingDist)
+        pinnedPoints[idx].screenPosition = normalizedPoint
+        syncPinnedState()
     }
 
     func undoLastPin() {
@@ -565,12 +661,12 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         }
 
         let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth
-        guard let depthData else { return }
-
-        let grid = extractPortraitDepthGrid(
-            from: depthData.depthMap,
-            confidenceBuffer: depthData.confidenceMap
-        )
+        let grid: [Float] = depthData.map {
+            extractPortraitDepthGrid(
+                from: $0.depthMap,
+                confidenceBuffer: $0.confidenceMap
+            )
+        } ?? []
 
         let res = cam.imageResolution
         let intr = cam.intrinsics
@@ -579,9 +675,9 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         let cxNorm = res.width > 0 ? Float(intr.columns.2.x) / Float(res.width) : 0.5
         let cyNorm = res.height > 0 ? Float(intr.columns.2.y) / Float(res.height) : 0.5
 
-        // Center distance & world position under laser reticle
+        // Center distance & world position under laser reticle (LiDAR grid when available)
         let midIdx = (gridHeight / 2) * gridWidth + (gridWidth / 2)
-        let centerDist = (midIdx < grid.count && grid[midIdx] > 0.14) ? grid[midIdx] : nil
+        let centerDist = (!grid.isEmpty && midIdx < grid.count && grid[midIdx] > 0.14) ? grid[midIdx] : nil
         let centerWorld = centerDist.map {
             LiveMeasurementAnalyzer.unprojectDepthPixel(
                 gx: gridWidth / 2,
@@ -597,8 +693,8 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             )
         }
 
-        // Depth-edge target (doorways, walls, surfaces, objects)
-        var target = LiveMeasurementAnalyzer.analyzeCrosshairDepth(
+        // Depth-edge target (LiDAR only)
+        var target: LiveTargetMeasurement? = grid.isEmpty ? nil : LiveMeasurementAnalyzer.analyzeCrosshairDepth(
             depths: grid,
             width: gridWidth,
             height: gridHeight,
@@ -609,7 +705,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             cameraTransform: camT
         )
 
-        // Fuse with ARKit classified plane hit when NOT looking through a doorway portal
+        // Fuse with ARKit classified plane hit (works on ALL iPhones, LiDAR and standard ARKit)
         if target?.kind != .doorway,
            let planeHit = raycastPlaneHit(planes: planes, cameraTransform: camT, cam: cam, vpSize: vpSize) {
             target = planeHit
@@ -624,9 +720,9 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             target = t
         }
 
-        // Stairs (planes first, then vertical depth column)
+        // Stairs (planes first, then vertical depth column if LiDAR present)
         let stairs = LiveMeasurementAnalyzer.detectStairsFromPlanes(planes, cameraTransform: camT)
-            ?? LiveMeasurementAnalyzer.detectStairsFromDepthColumn(
+            ?? (grid.isEmpty ? nil : LiveMeasurementAnalyzer.detectStairsFromDepthColumn(
                 depths: grid,
                 width: gridWidth,
                 height: gridHeight,
@@ -635,7 +731,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
                 cxNorm: cxNorm,
                 cyNorm: cyNorm,
                 cameraTransform: camT
-            )
+            ))
 
         // Wall corner / slope angle
         let corner = LiveMeasurementAnalyzer.detectCornerAngle(planes: planes, cameraTransform: camT)
@@ -650,6 +746,9 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         )
 
         bridge.lock.lock()
+        bridge.latestDepthGrid = grid
+        bridge.latestCameraTransform = camT
+        bridge.latestIntrinsics = (fxNorm, fyNorm, cxNorm, cyNorm)
         bridge.latestCrosshairWorld = centerWorld ?? target?.worldCenter
         bridge.latestCrosshairDist = centerDist ?? target?.distanceMeters
         bridge.latestCrosshairAngle = target?.surfaceAngleDeg

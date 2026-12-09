@@ -9,6 +9,7 @@ struct ScanLibraryView: View {
     let onOpenScan: (ScanMetadata) -> Void
     let onOpenLiveMeasure: @MainActor () -> Void
     let onOpenWallArt: @MainActor () -> Void
+    let onOpenGalleryRooms: @MainActor () -> Void
 
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
@@ -38,6 +39,7 @@ struct ScanLibraryView: View {
                     }
 
                     wallArtHeroCard
+                    galleryCuratorHeroCard
                     blueprintHeroCard
                     moreToolsRow
 
@@ -219,7 +221,7 @@ struct ScanLibraryView: View {
             Image(systemName: "info.circle")
                 .font(GalleryTheme.body(15, weight: .semibold))
                 .foregroundStyle(GalleryTheme.accent)
-            Text("LiDAR sensor not detected on this device. Preview mode & saved models remain available.")
+            Text("Standard ARKit Ready · Wall Art & Blueprint work on all iPhones (3D LiDAR tools require iPhone Pro).")
                 .font(GalleryTheme.body(12, weight: .medium))
                 .foregroundStyle(GalleryTheme.inkSecondary)
         }
@@ -316,7 +318,57 @@ struct ScanLibraryView: View {
         .foregroundStyle(GalleryTheme.inkSecondary)
     }
 
-    // MARK: - Primary Hero 2: Blueprint Measure
+    // MARK: - Primary Hero 2: Gallery Room Curator (Clean Flat-Plane 3D Rooms)
+
+    private var galleryCuratorHeroCard: some View {
+        Button {
+            onOpenGalleryRooms()
+        } label: {
+            HStack(spacing: 14) {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(GalleryTheme.sage.opacity(0.12))
+                    .frame(width: 52, height: 52)
+                    .overlay {
+                        Image(systemName: "building.columns")
+                            .font(GalleryTheme.body(21, weight: .medium))
+                            .foregroundStyle(GalleryTheme.sage)
+                    }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Gallery Room Curator")
+                        .font(GalleryTheme.title(20, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
+                    Text("Scan rooms into clean flat planes & curate large works across walls.")
+                        .font(GalleryTheme.body(13, weight: .regular))
+                        .foregroundStyle(GalleryTheme.inkSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer(minLength: 4)
+
+                Text("Rooms")
+                    .font(GalleryTheme.body(13, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.sage)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(GalleryTheme.sage.opacity(0.12))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(GalleryTheme.sage.opacity(0.35), lineWidth: 1))
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GalleryTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(GalleryTheme.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Primary Hero 3: Blueprint Measure
 
     private var blueprintHeroCard: some View {
         Button {

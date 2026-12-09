@@ -21,7 +21,9 @@ jobs:
         run: xcodegen generate
 
       - name: Build LumaScan (Generic iOS)
+        shell: bash
         run: |
+          set -o pipefail
           xcodebuild build \
             -project LumaScan.xcodeproj \
             -scheme LumaScan \
@@ -29,10 +31,18 @@ jobs:
             -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" 2>&1 | tee /tmp/build.log
+          STATUS=${PIPESTATUS[0]}
+          if [ $STATUS -ne 0 ]; then
+            echo "=== COMPILER / TEST ERRORS ==="
+            grep -E "(^|[[:space:]]).*:[[:space:]]*error:|fatal error:|BUILD FAILED" /tmp/build.log | tail -n 80 || true
+          fi
+          exit $STATUS
 
       - name: Run Unit Tests on iPhone Simulator
+        shell: bash
         run: |
+          set -o pipefail
           SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
           import json, sys
           data = json.load(sys.stdin)
@@ -48,4 +58,10 @@ jobs:
             -project LumaScan.xcodeproj \
             -scheme LumaScan \
             -destination "platform=iOS Simulator,id=$SIM_ID" \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/test.log
+          STATUS=${PIPESTATUS[0]}
+          if [ $STATUS -ne 0 ]; then
+            echo "=== COMPILER / TEST ERRORS ==="
+            grep -E "(^|[[:space:]]).*:[[:space:]]*error:|fatal error:|BUILD FAILED|TEST FAILED|XCTAssert" /tmp/test.log | tail -n 80 || true
+          fi
+          exit $STATUS

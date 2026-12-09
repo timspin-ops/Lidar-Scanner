@@ -817,7 +817,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         if let confidenceBuffer {
             CVPixelBufferLockBaseAddress(confidenceBuffer, .readOnly)
             if let base = CVPixelBufferGetBaseAddress(confidenceBuffer) {
-                confPtr = base.assumingMemoryBound(to: UInt8.self)
+                confPtr = UnsafePointer(base.assumingMemoryBound(to: UInt8.self))
                 confRowBytes = CVPixelBufferGetBytesPerRow(confidenceBuffer)
             }
         }

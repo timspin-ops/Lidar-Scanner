@@ -127,7 +127,7 @@ struct MeasuredPlaneInput: Sendable {
 
 struct PinnedPoint: Identifiable, Equatable, Sendable {
     let id: UUID
-    let worldPosition: SIMD3<Float>
+    var worldPosition: SIMD3<Float>
     var screenPosition: SIMD2<Float>?
 
     init(id: UUID = UUID(), worldPosition: SIMD3<Float>, screenPosition: SIMD2<Float>? = nil) {

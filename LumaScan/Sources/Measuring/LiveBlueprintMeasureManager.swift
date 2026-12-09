@@ -20,7 +20,7 @@ private final class MeasurePipelineBridge: @unchecked Sendable {
     var smoothedTarget: LiveTargetMeasurement?
     var targetLastSeenTimestamp: TimeInterval = 0
     var latestTargetWorldCorners: [SIMD3<Float>] = []
-    var latestSceneFeatures: [(id: UUID, worldCorners: [SIMD3<Float>])] = []
+    var latestSceneFeatureCorners: [[SIMD3<Float>]] = []
     var lockedSnapshots: [(id: UUID, measurement: LiveTargetMeasurement)] = []
     var pinnedIDsAndPositions: [(id: UUID, worldPos: SIMD3<Float>)] = []
 }
@@ -74,8 +74,8 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
     private var meshNodes: [UUID: SCNNode] = [:]
     private let blueprintRootNode = SCNNode()
 
-    private let gridWidth = 48
-    private let gridHeight = 36
+    nonisolated private let gridWidth = 48
+    nonisolated private let gridHeight = 36
 
     override init() {
         super.init()
@@ -106,7 +106,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         bridge.smoothedTarget = nil
         bridge.targetLastSeenTimestamp = 0
         bridge.latestTargetWorldCorners.removeAll()
-        bridge.latestSceneFeatures.removeAll()
+        bridge.latestSceneFeatureCorners.removeAll()
         bridge.lastAnalyzeTimestamp = 0
         bridge.lock.unlock()
 
@@ -596,7 +596,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         let pinsToProject = bridge.pinnedIDsAndPositions
         let lockedToProject = bridge.lockedSnapshots
         let targetCornersToProject = bridge.latestTargetWorldCorners
-        let sceneFeaturesToProject = bridge.latestSceneFeatures
+        let sceneFeatureCornersToProject = bridge.latestSceneFeatureCorners
         let frozen = bridge.isFrozen
         let shouldAnalyze = !frozen && (frame.timestamp - bridge.lastAnalyzeTimestamp) >= 0.065
         if shouldAnalyze {
@@ -633,9 +633,9 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             }
             : nil
 
-        var projectedSceneFeatures: [UUID: [SIMD2<Float>]] = [:]
-        for feat in sceneFeaturesToProject where feat.worldCorners.count == 4 {
-            projectedSceneFeatures[feat.id] = feat.worldCorners.map { wp in
+        let projectedSceneFeatures: [[SIMD2<Float>]] = sceneFeatureCornersToProject.map { corners in
+            guard corners.count == 4 else { return [] }
+            return corners.map { wp in
                 let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
                 return SIMD2<Float>(Float(sp.x) * invW, Float(sp.y) * invH)
             }
@@ -784,10 +784,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             bridge.smoothedTarget = nil
         }
         bridge.latestTargetWorldCorners = target?.worldCorners ?? []
-        bridge.latestSceneFeatures = extraFeatures.compactMap { feat in
-            guard feat.worldCorners.count == 4 else { return nil }
-            return (feat.id, feat.worldCorners)
-        }
+        bridge.latestSceneFeatureCorners = extraFeatures.map(\.worldCorners)
         bridge.lock.unlock()
 
         let finalDist = centerDist ?? target?.distanceMeters
@@ -822,7 +819,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         _ projectedPins: [UUID: SIMD2<Float>],
         projectedLocked: [UUID: [SIMD2<Float>]] = [:],
         projectedTargetCorners: [SIMD2<Float>]? = nil,
-        projectedSceneFeatures: [UUID: [SIMD2<Float>]] = [:]
+        projectedSceneFeatures: [[SIMD2<Float>]] = []
     ) {
         if !projectedPins.isEmpty && !pinnedPoints.isEmpty {
             for idx in 0..<pinnedPoints.count {
@@ -847,10 +844,9 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             targetMeasurement = current
         }
         if !projectedSceneFeatures.isEmpty && !sceneFeatures.isEmpty {
-            for idx in 0..<sceneFeatures.count {
-                if let corners = projectedSceneFeatures[sceneFeatures[idx].id] {
-                    sceneFeatures[idx].cornerScreenPoints = corners
-                }
+            let count = min(sceneFeatures.count, projectedSceneFeatures.count)
+            for idx in 0..<count where projectedSceneFeatures[idx].count == 4 {
+                sceneFeatures[idx].cornerScreenPoints = projectedSceneFeatures[idx]
             }
         }
     }

@@ -454,6 +454,8 @@ struct GallerySpaceEditorView: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var artImages: [UUID: UIImage] = [:]
     @State private var savedGroups: [ArtPhotoGroup] = []
+    @State private var resetCameraTrigger: Int = 0
+    @State private var reportPDFURL: CuratorShareURL?
 
     init(
         initialSpace: GallerySpace,
@@ -494,13 +496,53 @@ struct GallerySpaceEditorView: View {
                         selectedArtID: selectedArtID,
                         viewMode: viewMode,
                         artImages: artImages,
+                        resetCameraTrigger: resetCameraTrigger,
                         onSelectArt: { artID in
                             selectedArtID = artID
                             if let art = space.artworks.first(where: { $0.id == artID }) {
                                 selectedWallID = art.wallID
                             }
+                        },
+                        onSelectWall: { wallID in
+                            selectedWallID = wallID
+                            selectedArtID = space.artworks.first(where: { $0.wallID == wallID })?.id
                         }
                     )
+
+                    VStack(spacing: 0) {
+                        HStack {
+                            Text("1-finger angle · 2-finger move model · Pinch zoom")
+                                .font(GalleryTheme.body(11, weight: .medium))
+                                .foregroundStyle(GalleryTheme.ink)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(GalleryTheme.hudFill)
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(GalleryTheme.hudBorder, lineWidth: 0.8))
+
+                            Spacer()
+
+                            Button {
+                                resetCameraTrigger += 1
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.counterclockwise")
+                                    Text("Reset")
+                                }
+                                .font(GalleryTheme.body(11, weight: .semibold))
+                                .foregroundStyle(GalleryTheme.ink)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(GalleryTheme.hudFill)
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(GalleryTheme.hudBorder, lineWidth: 0.8))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 10)
+
+                        Spacer()
+                    }
 
                     wallSelectorStrip
                         .padding(10)
@@ -534,6 +576,9 @@ struct GallerySpaceEditorView: View {
                 }
                 pickerItems = []
             }
+        }
+        .sheet(item: $reportPDFURL) { item in
+            CuratorShareSheet(items: [item.url])
         }
     }
 
@@ -569,7 +614,36 @@ struct GallerySpaceEditorView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 175)
+            .frame(width: 160)
+
+            Menu {
+                Button {
+                    let pdf = buildRoomReportPDF()
+                    WallArtHangingReportGenerator.presentPrintDialog(
+                        pdfData: pdf,
+                        jobName: "\(space.name) Hanging Report"
+                    )
+                } label: {
+                    Label("Print Room & Nail Report", systemImage: "printer.fill")
+                }
+
+                Button {
+                    let pdf = buildRoomReportPDF()
+                    if let url = WallArtHangingReportGenerator.writeTemporaryPDF(pdf, fileName: "\(space.name)-Hanging-Report") {
+                        reportPDFURL = CuratorShareURL(url: url)
+                    }
+                } label: {
+                    Label("Share / Save PDF Report", systemImage: "doc.richtext")
+                }
+            } label: {
+                Image(systemName: "printer")
+                    .font(GalleryTheme.body(14, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.ink)
+                    .frame(width: 34, height: 34)
+                    .background(GalleryTheme.surface)
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(GalleryTheme.hairline, lineWidth: 1))
+            }
         }
     }
 
@@ -739,13 +813,26 @@ struct GallerySpaceEditorView: View {
                         }
                         .font(GalleryTheme.body(13, weight: .semibold))
                         .foregroundStyle(GalleryTheme.ink)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .frame(height: 44)
                         .background(GalleryTheme.surfaceMuted)
                         .clipShape(RoundedRectangle(cornerRadius: 11))
                         .overlay(RoundedRectangle(cornerRadius: 11).stroke(GalleryTheme.hairline, lineWidth: 1))
                     }
                 }
+
+                Button {
+                    autoSpaceSelectedWall()
+                } label: {
+                    Image(systemName: "align.horizontal.center.fill")
+                        .font(GalleryTheme.body(15, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
+                        .frame(width: 44, height: 44)
+                        .background(GalleryTheme.surfaceMuted)
+                        .clipShape(RoundedRectangle(cornerRadius: 11))
+                        .overlay(RoundedRectangle(cornerRadius: 11).stroke(GalleryTheme.hairline, lineWidth: 1))
+                }
+                .accessibilityLabel("Space wall artworks equally")
             }
         }
     }
@@ -799,6 +886,45 @@ struct GallerySpaceEditorView: View {
         addArtworksToSelectedWall(group.photos.map(\.image))
     }
 
+    private func autoSpaceSelectedWall() {
+        guard let wall = selectedWall else { return }
+        let wallIndices = space.artworks.indices
+            .filter { space.artworks[$0].wallID == wall.id }
+            .sorted { space.artworks[$0].horizontalOffsetMeters < space.artworks[$1].horizontalOffsetMeters }
+
+        if wallIndices.isEmpty, let firstGroup = savedGroups.first(where: { !$0.photos.isEmpty }) {
+            addArtworksToSelectedWall(firstGroup.photos.map(\.image))
+            return
+        }
+        guard !wallIndices.isEmpty else { return }
+
+        let totalArtW = wallIndices.reduce(Float(0)) { $0 + space.artworks[$1].widthMeters }
+        let n = Float(wallIndices.count)
+        let freeSpace = max(0.05 * (n + 1), wall.lengthMeters - totalArtW)
+        let equalGap = freeSpace / (n + 1)
+        let eyeY = min(1.48, space.ceilingHeightMeters * 0.56)
+
+        var cursorX = equalGap
+        for idx in wallIndices {
+            let w = space.artworks[idx].widthMeters
+            space.artworks[idx].horizontalOffsetMeters = min(wall.lengthMeters - w * 0.5, max(w * 0.5, cursorX + w * 0.5))
+            space.artworks[idx].centerHeightMeters = eyeY
+            cursorX += w + equalGap
+        }
+        persistChanges()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    private func buildRoomReportPDF() -> Data {
+        WallArtHangingReportGenerator.generateGalleryRoomReportPDF(
+            space: space,
+            artImages: artImages,
+            unit: .inches,
+            hardware: .sawtooth,
+            nailDropMeters: ArtHangingHardware.sawtooth.defaultDropMeters
+        )
+    }
+
     private func removeSelectedArtwork() {
         guard let idx = selectedArtIndex else { return }
         space.artworks.remove(at: idx)
@@ -813,23 +939,98 @@ struct GallerySpaceEditorView: View {
 
 // MARK: - SceneKit Clean Flat-Plane Architectural Renderer
 
+private struct CuratorShareURL: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct CuratorShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 private struct GalleryRoomSceneRepresentable: UIViewRepresentable {
     let space: GallerySpace
     let selectedWallID: UUID?
     let selectedArtID: UUID?
     let viewMode: CuratorViewMode
     let artImages: [UUID: UIImage]
+    let resetCameraTrigger: Int
     let onSelectArt: (UUID) -> Void
+    let onSelectWall: (UUID) -> Void
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: GalleryRoomSceneRepresentable
         var lastViewMode: CuratorViewMode?
         var lastFocusedWallID: UUID?
+        var lastResetTrigger: Int = 0
         let cameraNode = SCNNode()
         let roomRootNode = SCNNode()
 
+        // Smooth camera orbit / 2-finger whole-model translation / pinch zoom state
+        var target = SIMD3<Float>(0, 1.0, 0)
+        var yaw: Float = 0.0
+        var pitch: Float = 0.45
+        var distance: Float = 4.5
+        weak var twoFingerPan: UIPanGestureRecognizer?
+        weak var pinchGesture: UIPinchGestureRecognizer?
+
         init(_ parent: GalleryRoomSceneRepresentable) {
             self.parent = parent
+        }
+
+        func applyCamera(animated: Bool) {
+            let clampedPitch = max(0.06, min(1.48, pitch))
+            pitch = clampedPitch
+            distance = max(0.55, min(18.0, distance))
+
+            let horiz = distance * cosf(clampedPitch)
+            let camPos = SIMD3<Float>(
+                target.x + horiz * sinf(yaw),
+                target.y + distance * sinf(clampedPitch),
+                target.z + horiz * cosf(yaw)
+            )
+
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = animated ? 0.38 : 0.0
+            cameraNode.simdPosition = camPos
+            cameraNode.simdLook(at: target)
+            SCNTransaction.commit()
+        }
+
+        @objc func handleOneFingerOrbit(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            let delta = gesture.translation(in: view)
+            gesture.setTranslation(.zero, in: view)
+            yaw -= Float(delta.x) * 0.0085
+            pitch += Float(delta.y) * 0.0065
+            applyCamera(animated: false)
+        }
+
+        @objc func handleTwoFingerMoveModel(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view else { return }
+            let delta = gesture.translation(in: view)
+            gesture.setTranslation(.zero, in: view)
+
+            let camRight = SIMD3<Float>(cosf(yaw), 0, -sinf(yaw))
+            let camForward = SIMD3<Float>(-sinf(yaw), 0, -cosf(yaw))
+            let scale = max(0.0012, distance * 0.0022)
+            target -= camRight * Float(delta.x) * scale
+            target += camForward * Float(delta.y) * scale
+            applyCamera(animated: false)
+        }
+
+        @objc func handlePinchZoom(_ gesture: UIPinchGestureRecognizer) {
+            let s = Float(gesture.scale)
+            gesture.scale = 1.0
+            guard abs(s - 1.0) > 0.012 else { return }
+            distance = max(0.55, min(18.0, distance / max(0.25, s)))
+            applyCamera(animated: false)
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
@@ -839,13 +1040,29 @@ private struct GalleryRoomSceneRepresentable: UIViewRepresentable {
             for hit in hits {
                 var node: SCNNode? = hit.node
                 while let n = node {
-                    if let name = n.name, let uuid = UUID(uuidString: name) {
-                        parent.onSelectArt(uuid)
-                        return
+                    if let name = n.name {
+                        if let uuid = UUID(uuidString: name) {
+                            parent.onSelectArt(uuid)
+                            return
+                        }
+                        if name.hasPrefix("wall:"),
+                           let wallUUID = UUID(uuidString: String(name.dropFirst(5))) {
+                            parent.onSelectWall(wallUUID)
+                            return
+                        }
                     }
                     node = n.parent
                 }
             }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            let isPairA = (gestureRecognizer === twoFingerPan && otherGestureRecognizer === pinchGesture)
+            let isPairB = (gestureRecognizer === pinchGesture && otherGestureRecognizer === twoFingerPan)
+            return isPairA || isPairB
         }
     }
 
@@ -860,7 +1077,7 @@ private struct GalleryRoomSceneRepresentable: UIViewRepresentable {
 
         let cam = SCNCamera()
         cam.zNear = 0.05
-        cam.zFar = 60.0
+        cam.zFar = 80.0
         cam.fieldOfView = 52
         context.coordinator.cameraNode.camera = cam
         scene.rootNode.addChildNode(context.coordinator.cameraNode)
@@ -886,49 +1103,69 @@ private struct GalleryRoomSceneRepresentable: UIViewRepresentable {
         scene.rootNode.addChildNode(context.coordinator.roomRootNode)
         view.scene = scene
         view.pointOfView = context.coordinator.cameraNode
-        view.allowsCameraControl = (viewMode == .dollhouse)
+        view.allowsCameraControl = false
         view.antialiasingMode = .multisampling4X
+
+        let orbitPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleOneFingerOrbit(_:)))
+        orbitPan.minimumNumberOfTouches = 1
+        orbitPan.maximumNumberOfTouches = 1
+        view.addGestureRecognizer(orbitPan)
+
+        let twoPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTwoFingerMoveModel(_:)))
+        twoPan.minimumNumberOfTouches = 2
+        twoPan.maximumNumberOfTouches = 2
+        twoPan.delegate = context.coordinator
+        context.coordinator.twoFingerPan = twoPan
+        view.addGestureRecognizer(twoPan)
+
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinchZoom(_:)))
+        pinch.delegate = context.coordinator
+        context.coordinator.pinchGesture = pinch
+        view.addGestureRecognizer(pinch)
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tap)
 
         rebuildScene(in: context.coordinator)
-        updateCamera(in: context.coordinator, view: view)
+        updateCamera(in: context.coordinator, animated: false)
         return view
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
         context.coordinator.parent = self
-        uiView.allowsCameraControl = (viewMode == .dollhouse)
+        uiView.allowsCameraControl = false
         rebuildScene(in: context.coordinator)
-        if context.coordinator.lastViewMode != viewMode || (viewMode == .focusWall && context.coordinator.lastFocusedWallID != selectedWallID) {
-            updateCamera(in: context.coordinator, view: uiView)
+        let shouldReset = context.coordinator.lastResetTrigger != resetCameraTrigger
+        let modeChanged = context.coordinator.lastViewMode != viewMode
+        let wallChanged = (viewMode == .focusWall && context.coordinator.lastFocusedWallID != selectedWallID)
+        if shouldReset || modeChanged || wallChanged {
+            context.coordinator.lastResetTrigger = resetCameraTrigger
+            updateCamera(in: context.coordinator, animated: true)
         }
     }
 
-    private func updateCamera(in coord: Coordinator, view: SCNView) {
+    private func updateCamera(in coord: Coordinator, animated: Bool) {
         coord.lastViewMode = viewMode
         coord.lastFocusedWallID = selectedWallID
-
-        SCNTransaction.begin()
-        SCNTransaction.animationDuration = 0.45
 
         if viewMode == .focusWall,
            let wall = space.walls.first(where: { $0.id == selectedWallID }) ?? space.walls.first {
             let mid2 = wall.center2D
             let n2 = wall.inwardNormal2D
             let dist = max(2.0, min(5.5, wall.lengthMeters * 0.85))
-            let eyeY = min(wall.heightMeters * 0.60, 1.50)
-            let camPos = SIMD3<Float>(mid2.x + n2.x * dist, eyeY, mid2.y + n2.y * dist)
-            coord.cameraNode.simdPosition = camPos
-            coord.cameraNode.simdLook(at: SIMD3<Float>(mid2.x, eyeY * 0.95, mid2.y))
+            let eyeY = min(wall.heightMeters * 0.56, 1.48)
+            coord.target = SIMD3<Float>(mid2.x, eyeY * 0.95, mid2.y)
+            coord.distance = dist
+            coord.yaw = atan2f(n2.x, n2.y)
+            coord.pitch = 0.08
         } else {
             let maxSpan = max(3.5, max(space.boundingWidthMeters, space.boundingLengthMeters))
-            coord.cameraNode.simdPosition = SIMD3<Float>(0, maxSpan * 0.95, maxSpan * 1.15)
-            coord.cameraNode.simdLook(at: SIMD3<Float>(0, space.ceilingHeightMeters * 0.35, 0))
+            coord.target = SIMD3<Float>(0, space.ceilingHeightMeters * 0.35, 0)
+            coord.distance = maxSpan * 1.45
+            coord.yaw = 0.0
+            coord.pitch = 0.58
         }
-
-        SCNTransaction.commit()
+        coord.applyCamera(animated: animated)
     }
 
     private func rebuildScene(in coord: Coordinator) {
@@ -976,6 +1213,7 @@ private struct GalleryRoomSceneRepresentable: UIViewRepresentable {
             wallMat.isDoubleSided = false
             innerPlane.materials = [wallMat]
             let innerNode = SCNNode(geometry: innerPlane)
+            innerNode.name = "wall:\(wall.id.uuidString)"
             wallContainer.addChildNode(innerNode)
 
             // Architectural top outline beam so footprint stays crisp from above
@@ -988,6 +1226,25 @@ private struct GalleryRoomSceneRepresentable: UIViewRepresentable {
             let capNode = SCNNode(geometry: topCap)
             capNode.simdPosition = SIMD3<Float>(0, Float(wallH * 0.5), -0.025)
             wallContainer.addChildNode(capNode)
+
+            // Floating double-sided wall label above top rail so user always knows which wall is which
+            let signImg = makeWallSignTexture(
+                label: "\(wall.label) · \(String(format: "%.1fft", wall.lengthMeters * 3.28084))",
+                isSelected: isSelected
+            )
+            let signPlane = SCNPlane(width: 0.85, height: 0.22)
+            let signMat = SCNMaterial()
+            signMat.diffuse.contents = signImg
+            signMat.lightingModel = .constant
+            signMat.isDoubleSided = true
+            signPlane.materials = [signMat]
+            let signNode = SCNNode(geometry: signPlane)
+            signNode.name = "wall:\(wall.id.uuidString)"
+            signNode.simdPosition = SIMD3<Float>(0, Float(wallH * 0.5) + 0.16, 0.0)
+            let billboard = SCNBillboardConstraint()
+            billboard.freeAxes = [.Y]
+            signNode.constraints = [billboard]
+            wallContainer.addChildNode(signNode)
 
             // Placed Artworks mounted flush onto this wall's local interior plane
             for art in space.artworks where art.wallID == wall.id {
@@ -1093,6 +1350,26 @@ private struct GalleryRoomSceneRepresentable: UIViewRepresentable {
         }
 
         return holder
+    }
+
+    private func makeWallSignTexture(label: String, isSelected: Bool) -> UIImage {
+        let sz = CGSize(width: 340, height: 88)
+        let renderer = UIGraphicsImageRenderer(size: sz)
+        return renderer.image { ctx in
+            let bg = isSelected
+                ? UIColor(red: 0.722, green: 0.365, blue: 0.231, alpha: 0.96)
+                : UIColor(red: 0.12, green: 0.12, blue: 0.11, alpha: 0.88)
+            bg.setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: sz).insetBy(dx: 4, dy: 4), cornerRadius: 20).fill()
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 30, weight: .bold),
+                .foregroundColor: UIColor.white
+            ]
+            let str = label as NSString
+            let textSz = str.size(withAttributes: attrs)
+            str.draw(at: CGPoint(x: (sz.width - textSz.width) * 0.5, y: (sz.height - textSz.height) * 0.5), withAttributes: attrs)
+        }
     }
 }
 

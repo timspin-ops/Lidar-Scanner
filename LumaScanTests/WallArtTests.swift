@@ -526,4 +526,69 @@ final class WallArtTests: XCTestCase {
         XCTAssertEqual(dRings.dualNailSpacingMeters ?? 0, 0.29, accuracy: 0.02)
         XCTAssertEqual(dRings.nailHeightFromFloorMeters ?? 0, 1.65, accuracy: 0.002)
     }
+
+    func testGroupStoreSupportsTenPhotosAndActualSizeMode() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WallwrightTenGroupTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = WallArtGroupStore(baseDirectory: tempDir)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32))
+        let img = renderer.image { ctx in
+            UIColor.orange.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        }
+        let photos = (0..<10).map { _ in TrayPhoto(id: UUID(), image: img) }
+        store.saveGroups([
+            ArtPhotoGroup(index: 0, name: "Gallery Ten", photos: photos),
+            ArtPhotoGroup(index: 1, name: "Group 2", photos: []),
+            ArtPhotoGroup(index: 2, name: "Group 3", photos: [])
+        ])
+        let reloaded = WallArtGroupStore(baseDirectory: tempDir).loadGroups()
+        XCTAssertEqual(reloaded[0].photos.count, 10)
+
+        var art = DetectedArtwork(
+            id: UUID(),
+            indexLabel: "ART 1",
+            worldCenter: SIMD3<Float>(0, 1.4, -1.8),
+            worldNormal: SIMD3<Float>(0, 0, 1),
+            worldCorners: [],
+            screenCorners: [],
+            widthMeters: 0.30,
+            heightMeters: 0.40,
+            areaSqMeters: 0.12,
+            distanceMeters: 1.8,
+            confidence: 0.95,
+            lastSeenTimestamp: 1.0,
+            hasReplacementArt: true,
+            sizePreset: .matchDetected,
+            replacementImageAspectRatio: 1.5,
+            photoActualWidthMeters: 0.60
+        )
+        XCTAssertEqual(art.displayWidthMeters, 0.30, accuracy: 0.001)
+        XCTAssertEqual(art.displayHeightMeters, 0.40, accuracy: 0.001)
+
+        art.sizePreset = .photoActual
+        XCTAssertEqual(art.displayWidthMeters, 0.60, accuracy: 0.001)
+        XCTAssertEqual(art.displayHeightMeters, 0.40, accuracy: 0.001)
+    }
+
+    func testPrintableHangingReportGeneratesValidPDFWithRoomLayout() {
+        let space = GalleryRoomBuilder.buildCustomRectangularRoom(
+            name: "Main Gallery",
+            widthMeters: 4.5,
+            lengthMeters: 3.8,
+            ceilingHeightMeters: 2.8
+        )
+        let pdf = WallArtHangingReportGenerator.generateGalleryRoomReportPDF(
+            space: space,
+            artImages: [:],
+            unit: .inches,
+            hardware: .sawtooth,
+            nailDropMeters: ArtHangingHardware.sawtooth.defaultDropMeters
+        )
+        XCTAssertGreaterThan(pdf.count, 500)
+        let header = String(data: pdf.prefix(4), encoding: .ascii)
+        XCTAssertEqual(header, "%PDF")
+    }
 }

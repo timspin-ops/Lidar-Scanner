@@ -99,6 +99,11 @@ enum ArtCountFilter: Int, CaseIterable, Identifiable, Sendable {
     case three = 3
     case four = 4
     case five = 5
+    case six = 6
+    case seven = 7
+    case eight = 8
+    case nine = 9
+    case ten = 10
 
     var id: Int { rawValue }
 
@@ -230,6 +235,7 @@ struct NailGuideMetrics: Sendable, Equatable {
 
 enum StandardCanvasSize: String, CaseIterable, Identifiable, Sendable {
     case matchDetected = "Match"
+    case photoActual = "Actual Size"
     case size6x8 = "6×8\""
     case size8x10 = "8×10\""
     case size11x14 = "11×14\""
@@ -243,7 +249,7 @@ enum StandardCanvasSize: String, CaseIterable, Identifiable, Sendable {
     func dimensionsMeters(matchingAspectOf width: Float, height: Float) -> SIMD2<Float>? {
         let inchesPair: (Float, Float)?
         switch self {
-        case .matchDetected: inchesPair = nil
+        case .matchDetected, .photoActual: inchesPair = nil
         case .size6x8: inchesPair = (6, 8)
         case .size8x10: inchesPair = (8, 10)
         case .size11x14: inchesPair = (11, 14)
@@ -290,13 +296,24 @@ struct DetectedArtwork: Identifiable, Equatable, Sendable {
     var frameStyle: ArtFrameStyle = .galleryBlack
     var sizePreset: StandardCanvasSize = .matchDetected
     var scaleMultiplier: Float = 1.0
+    var replacementImageAspectRatio: Float? = nil
+    var photoActualWidthMeters: Float? = nil
 
     var displayWidthMeters: Float {
+        if sizePreset == .photoActual {
+            let w = photoActualWidthMeters ?? widthMeters
+            return w * scaleMultiplier
+        }
         let base = sizePreset.dimensionsMeters(matchingAspectOf: widthMeters, height: heightMeters)?.x ?? widthMeters
         return base * scaleMultiplier
     }
 
     var displayHeightMeters: Float {
+        if sizePreset == .photoActual {
+            let w = photoActualWidthMeters ?? widthMeters
+            let aspect = max(0.25, min(4.0, replacementImageAspectRatio ?? (widthMeters / max(0.05, heightMeters))))
+            return (w / aspect) * scaleMultiplier
+        }
         let base = sizePreset.dimensionsMeters(matchingAspectOf: widthMeters, height: heightMeters)?.y ?? heightMeters
         return base * scaleMultiplier
     }

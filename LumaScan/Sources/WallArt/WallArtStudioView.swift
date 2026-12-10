@@ -12,6 +12,7 @@ struct WallArtStudioView: View {
     @State private var showPhotoPicker = false
     @State private var showCustomizeSheet = false
     @State private var shareImageItem: IdentifiableImage?
+    @State private var shareFileURL: IdentifiableURL?
     @State private var renamingGroupIndex: Int?
     @State private var renameGroupText = ""
 
@@ -151,6 +152,9 @@ struct WallArtStudioView: View {
         .sheet(item: $shareImageItem) { item in
             ShareActivityView(items: [item.image])
         }
+        .sheet(item: $shareFileURL) { item in
+            ShareActivityView(items: [item.url])
+        }
     }
 
     // MARK: - Overlay Canvas
@@ -276,112 +280,9 @@ struct WallArtStudioView: View {
             // Visual drop zone when dragging onto open wall space
             if isDragging, dragHoverTargetID == nil, let pt = dragPoint {
                 let dropRect = CGRect(x: pt.x - 48, y: pt.y - 60, width: 96, height: 120)
-                let box = Path(roundedRect: dropRect, cornerRadius: 4)
-                context.fill(box, with: .color(GalleryTheme.accent.opacity(0.14)))
-                context.stroke(box, with: .color(GalleryTheme.accent), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-            }
-
-            // Nail Point & Level Guide (honors Sawtooth / Wire / 2 D-Rings top-edge drop offset)
-            if manager.showHangGuide {
-                for art in manager.artworks where art.screenCorners.count == 4 {
-                    let tl = CGPoint(x: CGFloat(art.screenCorners[0].x) * size.width, y: CGFloat(art.screenCorners[0].y) * size.height)
-                    let tr = CGPoint(x: CGFloat(art.screenCorners[1].x) * size.width, y: CGFloat(art.screenCorners[1].y) * size.height)
-                    let br = CGPoint(x: CGFloat(art.screenCorners[2].x) * size.width, y: CGFloat(art.screenCorners[2].y) * size.height)
-                    let bl = CGPoint(x: CGFloat(art.screenCorners[3].x) * size.width, y: CGFloat(art.screenCorners[3].y) * size.height)
-
-                    let guide = manager.nailGuideMetrics(for: art)
-                    let f = CGFloat(guide.normalizedYFractionFromTop)
-                    let leftHook = CGPoint(x: tl.x + (bl.x - tl.x) * f, y: tl.y + (bl.y - tl.y) * f)
-                    let rightHook = CGPoint(x: tr.x + (br.x - tr.x) * f, y: tr.y + (br.y - tr.y) * f)
-                    let botMid = CGPoint(x: 0.5 * (bl.x + br.x), y: 0.5 * (bl.y + br.y))
-
-                    let nailPts: [CGPoint]
-                    if guide.nailCount == 2 {
-                        let insetFrac: CGFloat = CGFloat(min(0.20, max(0.08, 0.055 / max(0.10, art.displayWidthMeters))))
-                        let n1 = CGPoint(
-                            x: leftHook.x + (rightHook.x - leftHook.x) * insetFrac,
-                            y: leftHook.y + (rightHook.y - leftHook.y) * insetFrac
-                        )
-                        let n2 = CGPoint(
-                            x: leftHook.x + (rightHook.x - leftHook.x) * (1.0 - insetFrac),
-                            y: leftHook.y + (rightHook.y - leftHook.y) * (1.0 - insetFrac)
-                        )
-                        var spanLine = Path()
-                        spanLine.move(to: n1)
-                        spanLine.addLine(to: n2)
-                        context.stroke(spanLine, with: .color(GalleryTheme.accent.opacity(0.8)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                        nailPts = [n1, n2]
-                    } else {
-                        nailPts = [CGPoint(x: 0.5 * (leftHook.x + rightHook.x), y: 0.5 * (leftHook.y + rightHook.y))]
-                    }
-
-                    for nPt in nailPts {
-                        var cross = Path()
-                        cross.move(to: CGPoint(x: nPt.x - 7, y: nPt.y))
-                        cross.addLine(to: CGPoint(x: nPt.x + 7, y: nPt.y))
-                        cross.move(to: CGPoint(x: nPt.x, y: nPt.y - 7))
-                        cross.addLine(to: CGPoint(x: nPt.x, y: nPt.y + 7))
-                        context.stroke(cross, with: .color(GalleryTheme.accent), lineWidth: 2.0)
-
-                        context.fill(
-                            Path(ellipseIn: CGRect(x: nPt.x - 3, y: nPt.y - 3, width: 6, height: 6)),
-                            with: .color(.white)
-                        )
-                    }
-
-                    let nailSummary: String
-                    if let fh = guide.nailHeightFromFloorMeters {
-                        if let span = guide.dualNailSpacingMeters {
-                            nailSummary = "2 Nails \(u.formatLength(fh)) up · \(u.formatLength(span)) apart"
-                        } else {
-                            nailSummary = "Nail \(u.formatLength(fh)) up · \(u.formatLength(guide.dropFromTopMeters)) down"
-                        }
-                    } else {
-                        if let span = guide.dualNailSpacingMeters {
-                            nailSummary = "\(u.formatLength(guide.dropFromTopMeters)) down · \(u.formatLength(span)) apart"
-                        } else {
-                            nailSummary = "Nail \(u.formatLength(guide.dropFromTopMeters)) below top"
-                        }
-                    }
-
-                    let txt = context.resolve(
-                        Text(nailSummary)
-                            .font(GalleryTheme.metric(10, weight: .semibold))
-                            .foregroundColor(GalleryTheme.ink)
-                    )
-                    let mSize = txt.measure(in: CGSize(width: 240, height: 22))
-                    let labelPt = CGPoint(x: max(90, min(size.width - 90, botMid.x)), y: min(size.height - 190, botMid.y + 15))
-                    let rect = CGRect(x: labelPt.x - (mSize.width + 12) * 0.5, y: labelPt.y - 10, width: mSize.width + 12, height: 20)
-                    let pill = Path(roundedRect: rect, cornerRadius: 10)
-                    context.fill(pill, with: .color(GalleryTheme.hudFill))
-                    context.stroke(pill, with: .color(GalleryTheme.hudBorder), lineWidth: 0.8)
-                    context.draw(txt, at: labelPt)
-                }
-
-                // Spirit level bar near top center
-                let lvlCenter = CGPoint(x: size.width * 0.5, y: 112)
-                let rollRad = CGFloat(manager.levelRollDegrees * (Float.pi / 180.0))
-                let barHalf: CGFloat = 54
-                let dx = cos(rollRad) * barHalf
-                let dy = sin(rollRad) * barHalf
-                var bar = Path()
-                bar.move(to: CGPoint(x: lvlCenter.x - dx, y: lvlCenter.y - dy))
-                bar.addLine(to: CGPoint(x: lvlCenter.x + dx, y: lvlCenter.y + dy))
-                let lvlColor: Color = manager.isPhoneLevel ? GalleryTheme.sage : GalleryTheme.accent
-                context.stroke(bar, with: .color(lvlColor), lineWidth: 2.5)
-
-                let lvlText = manager.isPhoneLevel
-                    ? "LEVEL"
-                    : String(format: "%.1f°", manager.levelRollDegrees)
-                let resLvl = context.resolve(
-                    Text(lvlText)
-                        .font(GalleryTheme.metric(10, weight: .bold))
-                        .foregroundColor(.white)
-                )
-                let lSize = resLvl.measure(in: CGSize(width: 80, height: 20))
-                let lRect = CGRect(x: lvlCenter.x - (lSize.width + 12) * 0.5, y: lvlCenter.y - 24, width: lSize.width + 12, height: 18)
-                context.fill(Path(roundedRect: lRect, cornerRadius: 9), with: .color(lvlColor))
-                context.draw(resLvl, at: CGPoint(x: lvlCenter.x, y: lvlCenter.y - 15))
+                let dropBox = Path(roundedRect: dropRect, cornerRadius: 4)
+                context.fill(dropBox, with: .color(GalleryTheme.accent.opacity(0.14)))
+                context.stroke(dropBox, with: .color(GalleryTheme.accent), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
             }
         }
     }
@@ -580,7 +481,7 @@ struct WallArtStudioView: View {
     private func selectedArtworkQuickBar(_ sel: DetectedArtwork) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(sel.indexLabel)
+                Text(sel.isLocked && !sel.hasReplacementArt && !sel.isPinnedByUser ? "\(sel.indexLabel) · Confirmed" : sel.indexLabel)
                     .font(GalleryTheme.body(11, weight: .semibold))
                     .foregroundStyle(GalleryTheme.accent)
                 Text(manager.unit.formatDimensions(width: sel.displayWidthMeters, height: sel.displayHeightMeters))
@@ -589,6 +490,21 @@ struct WallArtStudioView: View {
             }
 
             Spacer()
+
+            if sel.hasReplacementArt {
+                Button {
+                    let next: StandardCanvasSize = (sel.sizePreset == .photoActual) ? .matchDetected : .photoActual
+                    manager.updateSelectedSizePreset(next)
+                } label: {
+                    Text(sel.sizePreset == .photoActual ? "Match Frame" : "Actual Size")
+                        .font(GalleryTheme.body(11, weight: .semibold))
+                        .foregroundStyle(sel.sizePreset == .photoActual ? .white : GalleryTheme.accent)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(sel.sizePreset == .photoActual ? GalleryTheme.accent : GalleryTheme.accentSoft)
+                        .clipShape(Capsule())
+                }
+            }
 
             Button {
                 showCustomizeSheet = true
@@ -725,7 +641,7 @@ struct WallArtStudioView: View {
                                     VStack(spacing: 3) {
                                         Image(systemName: "plus")
                                             .font(GalleryTheme.body(16, weight: .semibold))
-                                        Text("\(manager.trayPhotos.count)/5")
+                                        Text("\(manager.trayPhotos.count)/\(WallArtStudioManager.maxTrayPhotos)")
                                             .font(GalleryTheme.body(10, weight: .semibold))
                                     }
                                     .foregroundStyle(GalleryTheme.accent)
@@ -890,57 +806,53 @@ struct WallArtStudioView: View {
                         Text("How many artworks are on this wall?")
                             .font(GalleryTheme.body(14, weight: .semibold))
                             .foregroundStyle(GalleryTheme.ink)
-                        Picker("Art Count", selection: $manager.countFilter) {
-                            ForEach(ArtCountFilter.allCases) { count in
-                                Text(count.shortLabel).tag(count)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(ArtCountFilter.allCases) { count in
+                                    let isActive = (manager.countFilter == count)
+                                    Button {
+                                        manager.countFilter = count
+                                    } label: {
+                                        Text(count.shortLabel)
+                                            .font(GalleryTheme.metric(13, weight: .semibold))
+                                            .foregroundStyle(isActive ? .white : GalleryTheme.ink)
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 32)
+                                            .background(isActive ? GalleryTheme.ink : GalleryTheme.surfaceMuted)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         }
-                        .pickerStyle(.segmented)
-                        Text("Pick a number (like 3) to keep only the largest pieces and push small background items aside.")
+                        Text("Once the chosen count is found, scanning stops automatically. Tap any wall spot to confirm or add art.")
                             .font(GalleryTheme.body(12, weight: .regular))
                             .foregroundStyle(GalleryTheme.inkSecondary)
                     }
                     .padding(.vertical, 4)
 
-                    Toggle("Show Measurements", isOn: $manager.showMeasurements)
-                    Toggle("Nail & Level Guide", isOn: $manager.showHangGuide)
-
-                    if manager.showHangGuide {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Artwork Fixing Type")
-                                .font(GalleryTheme.body(13, weight: .semibold))
-                            Picker("Artwork Fixing", selection: $manager.hangingHardware) {
-                                ForEach(ArtHangingHardware.allCases) { hw in
-                                    Text(hw.rawValue).tag(hw)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-
-                            HStack {
-                                Text("Drop Below Top Edge")
-                                    .font(GalleryTheme.body(13, weight: .medium))
-                                Spacer()
-                                Text(manager.unit.formatLength(manager.nailDropFromTopMeters))
-                                    .font(GalleryTheme.metric(13, weight: .bold))
-                                    .foregroundStyle(GalleryTheme.accent)
-                            }
-                            Slider(
-                                value: Binding(
-                                    get: { Double(manager.nailDropFromTopMeters) },
-                                    set: { manager.nailDropFromTopMeters = Float($0) }
-                                ),
-                                in: 0.0127...0.2032,
-                                step: 0.00635
-                            )
-                            .tint(GalleryTheme.accent)
-
-                            Text(manager.hangingHardware.helperNote)
-                                .font(GalleryTheme.body(11, weight: .regular))
-                                .foregroundStyle(GalleryTheme.inkSecondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Minimum Art Size")
+                                .font(GalleryTheme.body(14, weight: .medium))
+                            Spacer()
+                            Text(String(format: "%.0f\" × %.0f\"", manager.minArtSizeInches, manager.minArtSizeInches))
+                                .font(GalleryTheme.metric(13, weight: .bold))
+                                .foregroundStyle(GalleryTheme.accent)
                         }
-                        .padding(.vertical, 4)
+                        Slider(
+                            value: Binding(
+                                get: { Double(manager.minArtSizeInches) },
+                                set: { manager.minArtSizeInches = Float($0) }
+                            ),
+                            in: 4...36,
+                            step: 1
+                        )
+                        .tint(GalleryTheme.accent)
                     }
+                    .padding(.vertical, 2)
 
+                    Toggle("Show Measurements", isOn: $manager.showMeasurements)
                     Toggle("Freeze Frame", isOn: $manager.isFrozen)
 
                     Picker("Units", selection: $manager.unit) {
@@ -1022,6 +934,25 @@ struct WallArtStudioView: View {
                 }
 
                 Section {
+                    Button {
+                        manager.autoSpaceArtworksEqually()
+                        showCustomizeSheet = false
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Auto-Space Equally on Wall")
+                                    .font(GalleryTheme.body(14, weight: .semibold))
+                                    .foregroundStyle(GalleryTheme.accent)
+                                Text("Evenly spaces current frames or places your group photos across the wall.")
+                                    .font(GalleryTheme.body(12, weight: .regular))
+                                    .foregroundStyle(GalleryTheme.inkSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "align.horizontal.center.fill")
+                                .foregroundStyle(GalleryTheme.accent)
+                        }
+                    }
+
                     ForEach(GalleryWallLayoutTemplate.allCases) { template in
                         Button {
                             manager.applyWallLayoutTemplate(template)
@@ -1053,7 +984,7 @@ struct WallArtStudioView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.name)
                                     .font(GalleryTheme.body(14, weight: .semibold))
-                                Text("\(group.photos.count)/5 photos")
+                                Text("\(group.photos.count)/\(WallArtStudioManager.maxTrayPhotos) photos")
                                     .font(GalleryTheme.metric(12, weight: .regular))
                                     .foregroundStyle(GalleryTheme.inkSecondary)
                             }
@@ -1080,6 +1011,65 @@ struct WallArtStudioView: View {
                         .font(GalleryTheme.body(12, weight: .semibold))
                 } footer: {
                     Text("Tip: Long-press any group pill at the bottom of the camera screen to rename it.")
+                        .font(GalleryTheme.body(11, weight: .regular))
+                }
+
+                Section {
+                    Picker("Artwork Fixing", selection: $manager.hangingHardware) {
+                        ForEach(ArtHangingHardware.allCases) { hw in
+                            Text(hw.rawValue).tag(hw)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack {
+                        Text("Drop Below Top Edge")
+                            .font(GalleryTheme.body(13, weight: .medium))
+                        Spacer()
+                        Text(manager.unit.formatLength(manager.nailDropFromTopMeters))
+                            .font(GalleryTheme.metric(13, weight: .bold))
+                            .foregroundStyle(GalleryTheme.accent)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(manager.nailDropFromTopMeters) },
+                            set: { manager.nailDropFromTopMeters = Float($0) }
+                        ),
+                        in: 0.0127...0.2032,
+                        step: 0.00635
+                    )
+                    .tint(GalleryTheme.accent)
+
+                    Button {
+                        let pdf = manager.generateHangingReportPDF()
+                        showCustomizeSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            WallArtHangingReportGenerator.presentPrintDialog(
+                                pdfData: pdf,
+                                jobName: "Wallwright Hanging Report"
+                            )
+                        }
+                    } label: {
+                        Label("Print Hanging & Nail Report", systemImage: "printer.fill")
+                            .foregroundStyle(GalleryTheme.accent)
+                    }
+
+                    Button {
+                        let pdf = manager.generateHangingReportPDF()
+                        if let url = WallArtHangingReportGenerator.writeTemporaryPDF(pdf, fileName: "Wallwright-Hanging-Report") {
+                            showCustomizeSheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                shareFileURL = IdentifiableURL(url: url)
+                            }
+                        }
+                    } label: {
+                        Label("Share / Save PDF Report", systemImage: "doc.richtext")
+                    }
+                } header: {
+                    Text("Printable Hanging & Nail Report")
+                        .font(GalleryTheme.body(12, weight: .semibold))
+                } footer: {
+                    Text("Includes wall dimensions, exact nail heights, hardware drop, and your latest 3D modeled room layout if available.")
                         .font(GalleryTheme.body(11, weight: .regular))
                 }
 
@@ -1152,6 +1142,11 @@ struct WallArtStudioView: View {
 private struct IdentifiableImage: Identifiable {
     let id = UUID()
     let image: UIImage
+}
+
+private struct IdentifiableURL: Identifiable {
+    let id = UUID()
+    let url: URL
 }
 
 private struct ShareActivityView: UIViewControllerRepresentable {

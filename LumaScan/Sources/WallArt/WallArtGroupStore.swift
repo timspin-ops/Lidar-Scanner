@@ -4,7 +4,7 @@ import UIKit
 /// Persists up to 3 Wall Art photo groups (each holding up to 5 photos) locally on device.
 final class WallArtGroupStore {
     static let groupCount = 3
-    static let maxPhotosPerGroup = 5
+    static let maxPhotosPerGroup = 10
 
     private struct StoredGroupManifest: Codable {
         let index: Int

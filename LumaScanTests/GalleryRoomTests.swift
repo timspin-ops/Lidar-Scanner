@@ -139,4 +139,66 @@ final class GalleryRoomTests: XCTestCase {
             .filter { $0.pathExtension.lowercased() == "jpg" }
         XCTAssertTrue(remainingJpg.isEmpty)
     }
+
+    func testFloorHeightIgnoresTablesAndBuildsStraightEdgeObstructions() {
+        let floor = MeasuredPlaneInput(
+            id: UUID(),
+            center: SIMD3<Float>(0, -1.2, 0),
+            normal: SIMD3<Float>(0, 1, 0),
+            extent: SIMD2<Float>(4.0, 3.5),
+            classification: MeshSemanticClass.floor.rawValue,
+            transform: matrix_identity_float4x4
+        )
+        let ceil = MeasuredPlaneInput(
+            id: UUID(),
+            center: SIMD3<Float>(0, 1.6, 0),
+            normal: SIMD3<Float>(0, -1, 0),
+            extent: SIMD2<Float>(4.0, 3.5),
+            classification: MeshSemanticClass.ceiling.rawValue,
+            transform: matrix_identity_float4x4
+        )
+        let table = MeasuredPlaneInput(
+            id: UUID(),
+            center: SIMD3<Float>(-0.4, -0.45, -0.3), // 0.75m above floor
+            normal: SIMD3<Float>(0, 1, 0),
+            extent: SIMD2<Float>(1.4, 0.8),
+            classification: MeshSemanticClass.none.rawValue, // Unclassified table must NOT become floor!
+            transform: matrix_identity_float4x4
+        )
+        let stool = MeasuredPlaneInput(
+            id: UUID(),
+            center: SIMD3<Float>(0.9, -0.75, 0.4), // 0.45m above floor
+            normal: SIMD3<Float>(0, 1, 0),
+            extent: SIMD2<Float>(0.5, 0.5),
+            classification: MeshSemanticClass.seat.rawValue,
+            transform: matrix_identity_float4x4
+        )
+        let wallN = MeasuredPlaneInput(
+            id: UUID(),
+            center: SIMD3<Float>(0, 0.2, -1.8),
+            normal: SIMD3<Float>(0, 0, 1),
+            extent: SIMD2<Float>(4.0, 2.8),
+            classification: MeshSemanticClass.wall.rawValue,
+            transform: matrix_identity_float4x4
+        )
+        let wallE = MeasuredPlaneInput(
+            id: UUID(),
+            center: SIMD3<Float>(2.0, 0.2, 0),
+            normal: SIMD3<Float>(-1, 0, 0),
+            extent: SIMD2<Float>(3.5, 2.8),
+            classification: MeshSemanticClass.wall.rawValue,
+            transform: matrix_identity_float4x4
+        )
+
+        let clean = GalleryRoomBuilder.buildCleanRoom(
+            name: "Studio with Desk",
+            from: [floor, ceil, table, stool, wallN, wallE]
+        )
+
+        XCTAssertEqual(clean.ceilingHeightMeters, 2.8, accuracy: 0.05)
+        XCTAssertEqual(clean.obstructions.count, 2)
+        let heights = clean.obstructions.map(\.heightMeters).sorted()
+        XCTAssertEqual(heights[0], 0.45, accuracy: 0.03)
+        XCTAssertEqual(heights[1], 0.75, accuracy: 0.03)
+    }
 }

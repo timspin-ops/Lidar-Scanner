@@ -27,6 +27,7 @@ private final class WallArtBridge: @unchecked Sendable {
     var latestIntrinsics: (fx: Float, fy: Float, cx: Float, cy: Float) = (0.78, 1.04, 0.5, 0.5)
     var trackedArtworks: [DetectedArtwork] = []
     var viewportSize = CGSize(width: 390, height: 844)
+    var interfaceOrientation: UIInterfaceOrientation = .portrait
 }
 
 private struct VisionWorkPacket: @unchecked Sendable {
@@ -39,6 +40,7 @@ private struct VisionWorkPacket: @unchecked Sendable {
     let cameraTransform: simd_float4x4
     let timestamp: TimeInterval
     let viewportSize: CGSize
+    let interfaceOrientation: UIInterfaceOrientation
     let countFilter: ArtCountFilter
     let minDimensionMeters: Float
     let tapSearchNorm: SIMD2<Float>?
@@ -208,8 +210,12 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
 
     func updateViewportSize(_ size: CGSize) {
         guard size.width > 10, size.height > 10 else { return }
+        let orient = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.interfaceOrientation }
+            .first ?? (size.width > size.height ? .landscapeRight : .portrait)
         bridge.lock.lock()
         bridge.viewportSize = size
+        bridge.interfaceOrientation = orient
         bridge.lock.unlock()
     }
 
@@ -696,6 +702,12 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         selectedArtworkID = artworks.first?.id
         syncBridgeArtworks()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func deleteArtwork(_ id: UUID) {
+        dismissArtwork(id)
+        selectedArtworkID = nil
+        showTransientBanner("Removed from wall", durationSeconds: 1.5)
     }
 
     func resetDismissed() {
@@ -1318,12 +1330,15 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         let intr = bridge.latestIntrinsics
         let depths = bridge.latestDepthGrid
         let planes = Array(bridge.latestPlanes.values)
+        let uiOrient = bridge.interfaceOrientation
         bridge.lock.unlock()
 
-        let minX = max(0.02, normalizedPoint.x - 0.10)
-        let maxX = min(0.98, normalizedPoint.x + 0.10)
-        let minY = max(0.02, normalizedPoint.y - 0.10)
-        let maxY = min(0.98, normalizedPoint.y + 0.10)
+        let portraitPt = WallArtAnalyzer.viewportToPortraitNormalized(normalizedPoint, orientation: uiOrient)
+
+        let minX = max(0.02, portraitPt.x - 0.10)
+        let maxX = min(0.98, portraitPt.x + 0.10)
+        let minY = max(0.02, portraitPt.y - 0.10)
+        let maxY = min(0.98, portraitPt.y + 0.10)
         let box = [
             SIMD2<Float>(minX, minY),
             SIMD2<Float>(maxX, minY),
@@ -1348,8 +1363,8 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
 
         let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
         let ray = WallArtAnalyzer.rayDirectionPortraitNormalized(
-            nx: normalizedPoint.x,
-            ny: normalizedPoint.y,
+            nx: portraitPt.x,
+            ny: portraitPt.y,
             fxNorm: intr.fx,
             fyNorm: intr.fy,
             cxNorm: intr.cx,
@@ -1432,8 +1447,9 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         }
         bridge.lock.lock()
         let vpSize = bridge.viewportSize
+        let uiOrient = bridge.interfaceOrientation
         bridge.lock.unlock()
-        let pt = frame.camera.projectPoint(worldPos, orientation: .portrait, viewportSize: vpSize)
+        let pt = frame.camera.projectPoint(worldPos, orientation: uiOrient, viewportSize: vpSize)
         return SIMD2<Float>(
             Float(pt.x / max(1, vpSize.width)),
             Float(pt.y / max(1, vpSize.height))
@@ -1760,6 +1776,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         bridge.lock.lock()
         let frozen = bridge.isFrozen
         let vpSize = bridge.viewportSize
+        let uiOrient = bridge.interfaceOrientation
         let activeFilter = bridge.countFilter
         let minDimM = bridge.minArtSizeMeters
         let tapSearch = bridge.pendingTapSearchNorm
@@ -1780,7 +1797,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         if hasTracked {
             for i in 0..<reprojected.count where reprojected[i].worldCorners.count == 4 {
                 reprojected[i].screenCorners = reprojected[i].worldCorners.map { wp in
-                    let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+                    let sp = cam.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
                     return SIMD2<Float>(Float(sp.x / max(1, vpSize.width)), Float(sp.y / max(1, vpSize.height)))
                 }
             }
@@ -1840,6 +1857,7 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             cameraTransform: camT,
             timestamp: frame.timestamp,
             viewportSize: vpSize,
+            interfaceOrientation: uiOrient,
             countFilter: activeFilter,
             minDimensionMeters: minDimM,
             tapSearchNorm: tapSearch,
@@ -1916,8 +1934,20 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
         )
 
         if let tapNorm = packet.tapSearchNorm {
-            let matched = measured.first(where: { WallArtAnalyzer.pointInQuad(tapNorm, quad: $0.screenCorners) })
-                ?? measured.min(by: { a, b in
+            let vpSize = packet.viewportSize
+            let uiOrient = packet.interfaceOrientation
+            let projectedMeasured: [DetectedArtwork] = measured.map { item in
+                var copy = item
+                if copy.worldCorners.count == 4 {
+                    copy.screenCorners = copy.worldCorners.map { wp in
+                        let sp = packet.camera.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
+                        return SIMD2<Float>(Float(sp.x / max(1, vpSize.width)), Float(sp.y / max(1, vpSize.height)))
+                    }
+                }
+                return copy
+            }
+            let matched = projectedMeasured.first(where: { WallArtAnalyzer.pointInQuad(tapNorm, quad: $0.screenCorners) })
+                ?? projectedMeasured.min(by: { a, b in
                     let ca = a.screenCorners.reduce(.zero, +) / Float(max(1, a.screenCorners.count))
                     let cb = b.screenCorners.reduce(.zero, +) / Float(max(1, b.screenCorners.count))
                     return simd_length(ca - tapNorm) < simd_length(cb - tapNorm)
@@ -1945,10 +1975,9 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
                 updated.append(picked)
                 targetID = picked.id
             }
-            let vpSize = bridge.viewportSize
             for i in 0..<updated.count where updated[i].worldCorners.count == 4 {
                 updated[i].screenCorners = updated[i].worldCorners.map { wp in
-                    let sp = packet.camera.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+                    let sp = packet.camera.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
                     return SIMD2<Float>(Float(sp.x / max(1, vpSize.width)), Float(sp.y / max(1, vpSize.height)))
                 }
             }
@@ -1983,9 +2012,10 @@ final class WallArtStudioManager: NSObject, ObservableObject, ARSessionDelegate 
             }
         }
         let vpSize = bridge.viewportSize
+        let uiOrient = bridge.interfaceOrientation
         for i in 0..<merged.count where merged[i].worldCorners.count == 4 {
             merged[i].screenCorners = merged[i].worldCorners.map { wp in
-                let sp = packet.camera.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+                let sp = packet.camera.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
                 return SIMD2<Float>(Float(sp.x / max(1, vpSize.width)), Float(sp.y / max(1, vpSize.height)))
             }
         }

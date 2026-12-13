@@ -1,9 +1,25 @@
 import Foundation
+import UIKit
 import simd
 
 /// Pure geometric Vision-rectangle + LiDAR-depth wall-plane analyzer for measuring multiple wall artworks
 /// simultaneously and tracking replacement art placement without drift.
 enum WallArtAnalyzer {
+
+    /// Converts top-left `[0, 1]` viewport coordinates from the active `UIInterfaceOrientation`
+    /// into ARKit's sensor-fixed `.portrait` normalized space used by depth grids and `VNImageRequestHandler(..., orientation: .right)`.
+    static func viewportToPortraitNormalized(_ pt: SIMD2<Float>, orientation: UIInterfaceOrientation) -> SIMD2<Float> {
+        switch orientation {
+        case .landscapeRight:
+            return SIMD2<Float>(1.0 - pt.y, pt.x)
+        case .landscapeLeft:
+            return SIMD2<Float>(pt.y, 1.0 - pt.x)
+        case .portraitUpsideDown:
+            return SIMD2<Float>(1.0 - pt.x, 1.0 - pt.y)
+        default:
+            return pt
+        }
+    }
 
     // MARK: - Portrait Normalized Ray & Unprojection Math (ARKit Camera Space)
 

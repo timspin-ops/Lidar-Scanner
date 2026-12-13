@@ -43,24 +43,58 @@ enum GalleryRoomBuilder {
     }
 
     static func buildCleanRoom(name: String, from planes: [MeasuredPlaneInput]) -> GallerySpace {
-        let floors = planes.filter { $0.normal.y > 0.75 }
+        let upPlanes = planes.filter { $0.normal.y > 0.75 }
         let ceilings = planes.filter { $0.normal.y < -0.75 }
-        let floorY = floors.map { $0.center.y }.min() ?? 0.0
-
         let rawWalls = planes.filter { abs($0.normal.y) < 0.38 && max($0.extent.x, $0.extent.y) >= 0.35 }
+
+        // Robust floor Y estimation that resists tables, desks, and stools
+        let explicitFloors = upPlanes.filter { $0.classification == MeshSemanticClass.floor.rawValue }
+        let floorCandidates = upPlanes.filter {
+            $0.classification != MeshSemanticClass.table.rawValue && $0.classification != MeshSemanticClass.seat.rawValue
+        }
+
+        func weightedLowestY(from candidates: [MeasuredPlaneInput], band: Float) -> Float? {
+            guard !candidates.isEmpty else { return nil }
+            let large = candidates.filter { ($0.extent.x * $0.extent.y) >= 0.25 }
+            let pool = large.isEmpty ? candidates : large
+            guard let minY = pool.map({ $0.center.y }).min() else { return nil }
+            let nearMin = pool.filter { abs($0.center.y - minY) <= band }
+            let totalWeight = nearMin.reduce(Float(0)) { $0 + max(0.05, $1.extent.x * $1.extent.y) }
+            guard totalWeight > 0 else { return minY }
+            return nearMin.reduce(Float(0)) { $0 + $1.center.y * max(0.05, $1.extent.x * $1.extent.y) } / totalWeight
+        }
+
+        var floorY: Float? = weightedLowestY(from: explicitFloors, band: 0.15)
+            ?? weightedLowestY(from: floorCandidates, band: 0.12)
+
+        // Check vertical wall bottoms in case only elevated horizontal surfaces (tables/desks) were scanned
+        let wallBottomYs: [Float] = rawWalls.map { p in
+            let axisZ = SIMD3<Float>(p.transform.columns.2.x, p.transform.columns.2.y, p.transform.columns.2.z)
+            let axisX = SIMD3<Float>(p.transform.columns.0.x, p.transform.columns.0.y, p.transform.columns.0.z)
+            let vertExtent = (abs(axisZ.y) >= abs(axisX.y)) ? p.extent.y : p.extent.x
+            return p.center.y - vertExtent * 0.5
+        }.sorted()
+        let wallFloorY: Float? = wallBottomYs.isEmpty ? nil : wallBottomYs[wallBottomYs.count / 2]
+
+        if let fY = floorY, let wFY = wallFloorY, wFY < fY - 0.22 {
+            floorY = wFY
+        } else if floorY == nil {
+            floorY = wallFloorY ?? 0.0
+        }
+        let resolvedFloorY = floorY ?? 0.0
 
         // Estimate clean ceiling height from detected ceiling or tallest vertical wall
         var estimatedCeilingH: Float = 2.65
         if let maxCeilY = ceilings.map({ $0.center.y }).max() {
-            estimatedCeilingH = max(2.1, min(5.5, maxCeilY - floorY))
+            estimatedCeilingH = max(2.1, min(5.5, maxCeilY - resolvedFloorY))
         } else if !rawWalls.isEmpty {
             let maxTopY = rawWalls.map { p -> Float in
                 let axisZ = SIMD3<Float>(p.transform.columns.2.x, p.transform.columns.2.y, p.transform.columns.2.z)
                 let axisX = SIMD3<Float>(p.transform.columns.0.x, p.transform.columns.0.y, p.transform.columns.0.z)
                 let vertExtent = (abs(axisZ.y) >= abs(axisX.y)) ? p.extent.y : p.extent.x
                 return p.center.y + vertExtent * 0.5
-            }.max() ?? (floorY + 2.65)
-            estimatedCeilingH = max(2.2, min(5.5, maxTopY - floorY))
+            }.max() ?? (resolvedFloorY + 2.65)
+            estimatedCeilingH = max(2.2, min(5.5, maxTopY - resolvedFloorY))
         }
 
         guard !rawWalls.isEmpty else {
@@ -241,6 +275,64 @@ enum GalleryRoomBuilder {
             builtWalls[i].label = "Wall \(suffix)"
         }
 
+        // Extract simplified straight-edge obstructions (tables, desks, chairs, counters) above floorY
+        var builtObstructions: [GalleryObstruction] = []
+        let sortedUp = upPlanes
+            .filter { $0.classification != MeshSemanticClass.floor.rawValue }
+            .sorted { ($0.extent.x * $0.extent.y) > ($1.extent.x * $1.extent.y) }
+
+        for p in sortedUp {
+            let h = p.center.y - resolvedFloorY
+            guard h >= 0.22 && h <= 1.55 else { continue }
+            let w = max(0.22, min(4.0, p.extent.x))
+            let d = max(0.22, min(4.0, p.extent.y))
+            guard max(w, d) >= 0.26 else { continue }
+
+            let c2 = SIMD2<Float>(p.center.x, p.center.z) - centroid
+            let isDup = builtObstructions.contains { existing in
+                simd_length(existing.center2D - c2) < 0.40 && abs(existing.heightMeters - h) < 0.25
+            }
+            guard !isDup else { continue }
+
+            let rawYaw = atan2f(-p.transform.columns.0.z, p.transform.columns.0.x)
+            var relYaw = rawYaw - baseAngle
+            while relYaw <= -.pi { relYaw += 2 * .pi }
+            while relYaw > .pi { relYaw -= 2 * .pi }
+            let snappedYawStep = (relYaw / (.pi * 0.5)).rounded()
+            let snappedRelYaw = snappedYawStep * (.pi * 0.5)
+            let useYaw = abs(relYaw - snappedRelYaw) <= (15.0 * .pi / 180.0) ? (baseAngle + snappedRelYaw) : rawYaw
+
+            let kind: GalleryObstructionKind
+            let label: String
+            switch p.classification {
+            case MeshSemanticClass.table.rawValue:
+                kind = .table; label = "Table"
+            case MeshSemanticClass.seat.rawValue:
+                kind = .seat; label = "Chair"
+            default:
+                if h < 0.56 {
+                    kind = .seat; label = "Stool / Chair"
+                } else if h <= 0.92 {
+                    kind = .table; label = "Table / Desk"
+                } else {
+                    kind = .cabinet; label = "Counter"
+                }
+            }
+
+            builtObstructions.append(
+                GalleryObstruction(
+                    id: UUID(),
+                    label: label,
+                    kind: kind,
+                    center2D: c2,
+                    widthMeters: w,
+                    depthMeters: d,
+                    heightMeters: h,
+                    yawRadians: useYaw
+                )
+            )
+        }
+
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return GallerySpace(
             id: UUID(),
@@ -249,7 +341,8 @@ enum GalleryRoomBuilder {
             floorY: 0,
             ceilingHeightMeters: estimatedCeilingH,
             walls: builtWalls,
-            artworks: []
+            artworks: [],
+            obstructions: builtObstructions
         )
     }
 }

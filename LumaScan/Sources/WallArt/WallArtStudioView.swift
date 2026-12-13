@@ -91,7 +91,8 @@ struct WallArtStudioView: View {
                 }
 
                 // HUD Chrome
-                VStack(spacing: 10) {
+                let isLandscape = geo.size.width > geo.size.height
+                VStack(spacing: isLandscape ? 6 : 10) {
                     topHUD
                     statusToastRow
                     Spacer()
@@ -102,9 +103,9 @@ struct WallArtStudioView: View {
 
                     bottomArtTrayDock(in: geo.size)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .padding(.bottom, 14)
+                .padding(.horizontal, isLandscape ? 16 : 14)
+                .padding(.top, isLandscape ? 4 : 8)
+                .padding(.bottom, isLandscape ? 8 : 14)
             }
             .coordinateSpace(name: "WallArtSpace")
         }
@@ -532,19 +533,21 @@ struct WallArtStudioView: View {
                 .accessibilityLabel("Clear photo or unpin")
             }
 
-            if !sel.isPinnedByUser {
-                Button {
-                    manager.dismissArtwork(sel.id)
-                } label: {
-                    Image(systemName: "eye.slash")
-                        .font(GalleryTheme.body(13, weight: .semibold))
-                        .foregroundStyle(GalleryTheme.inkSecondary)
-                        .frame(width: 32, height: 32)
-                        .background(GalleryTheme.surfaceMuted)
-                        .clipShape(Circle())
+            Button {
+                manager.deleteArtwork(sel.id)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "trash")
+                    Text("Delete")
                 }
-                .accessibilityLabel("Hide false detection")
+                .font(GalleryTheme.body(11, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(Color.red.opacity(0.88))
+                .clipShape(Capsule())
             }
+            .accessibilityLabel("Delete unwanted artwork")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

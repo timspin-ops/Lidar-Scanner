@@ -332,6 +332,34 @@ enum WallArtHangingReportGenerator {
             drawCenteredText("\(wall.label) (\(unit.formatLength(wall.lengthMeters)))", at: labelPos, font: .systemFont(ofSize: 9, weight: .bold), color: inkColor)
         }
 
+        // Draw simplified straight-edge furniture / obstructions in plan view
+        for obs in space.obstructions {
+            let hw = obs.widthMeters * 0.5
+            let hd = obs.depthMeters * 0.5
+            let c = cosf(obs.yawRadians)
+            let s = sinf(obs.yawRadians)
+            let localPts = [
+                SIMD2<Float>(-hw, -hd),
+                SIMD2<Float>(hw, -hd),
+                SIMD2<Float>(hw, hd),
+                SIMD2<Float>(-hw, hd)
+            ]
+            let worldPts = localPts.map { lp in
+                obs.center2D + SIMD2<Float>(lp.x * c + lp.y * s, -lp.x * s + lp.y * c)
+            }
+            cg.setFillColor(UIColor(red: 0.85, green: 0.82, blue: 0.77, alpha: 0.75).cgColor)
+            cg.setStrokeColor(mutedInk.cgColor)
+            cg.setLineWidth(1.0)
+            cg.beginPath()
+            for (k, wp) in worldPts.enumerated() {
+                let pt = toPlanPt(wp)
+                if k == 0 { cg.move(to: pt) } else { cg.addLine(to: pt) }
+            }
+            cg.closePath()
+            cg.drawPath(using: .fillStroke)
+            drawCenteredText(obs.label, at: toPlanPt(obs.center2D), font: .systemFont(ofSize: 7.5, weight: .semibold), color: mutedInk)
+        }
+
         y = planRect.maxY + 18
         drawText("Walls Overview", at: CGPoint(x: margin, y: y), font: .systemFont(ofSize: 13, weight: .bold), color: inkColor)
         y += 20

@@ -1259,6 +1259,43 @@ private struct GalleryRoomSceneRepresentable: UIViewRepresentable {
 
             root.addChildNode(wallContainer)
         }
+
+        // 3. Simplified Straight-Edge Obstructions (tables, desks, chairs, counters)
+        for obs in space.obstructions {
+            let obsW = CGFloat(max(0.20, obs.widthMeters))
+            let obsD = CGFloat(max(0.20, obs.depthMeters))
+            let obsH = CGFloat(max(0.18, obs.heightMeters))
+
+            let obsBox = SCNBox(width: obsW, height: obsH, length: obsD, chamferRadius: 0.006)
+            let sideMat = SCNMaterial()
+            sideMat.diffuse.contents = UIColor(red: 0.80, green: 0.77, blue: 0.71, alpha: 0.94)
+            sideMat.roughness.contents = 0.88
+            let topMat = SCNMaterial()
+            topMat.diffuse.contents = UIColor(red: 0.87, green: 0.84, blue: 0.79, alpha: 0.96)
+            topMat.roughness.contents = 0.75
+            // SCNBox material order: front, right, back, left, top, bottom
+            obsBox.materials = [sideMat, sideMat, sideMat, sideMat, topMat, sideMat]
+
+            let obsNode = SCNNode(geometry: obsBox)
+            obsNode.simdPosition = SIMD3<Float>(obs.center2D.x, Float(obsH * 0.5), obs.center2D.y)
+            obsNode.eulerAngles.y = obs.yawRadians
+
+            // Crisp top label so furniture obstructions are immediately identifiable
+            let lblPlane = SCNPlane(width: min(obsW * 0.85, 0.55), height: 0.14)
+            let lblMat = SCNMaterial()
+            lblMat.diffuse.contents = makeWallSignTexture(label: obs.label, isSelected: false)
+            lblMat.lightingModel = .constant
+            lblMat.isDoubleSided = true
+            lblPlane.materials = [lblMat]
+            let lblNode = SCNNode(geometry: lblPlane)
+            lblNode.simdPosition = SIMD3<Float>(0, Float(obsH * 0.5) + 0.09, 0)
+            let bill = SCNBillboardConstraint()
+            bill.freeAxes = [.Y]
+            lblNode.constraints = [bill]
+            obsNode.addChildNode(lblNode)
+
+            root.addChildNode(obsNode)
+        }
     }
 
     private func buildCuratorArtNode(

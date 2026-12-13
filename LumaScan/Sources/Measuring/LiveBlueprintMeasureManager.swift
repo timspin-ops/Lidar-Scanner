@@ -9,6 +9,7 @@ private final class MeasurePipelineBridge: @unchecked Sendable {
     let lock = NSLock()
     var isFrozen = false
     var viewportSize = CGSize(width: 390, height: 844)
+    var interfaceOrientation: UIInterfaceOrientation = .portrait
     var latestPlanes: [UUID: MeasuredPlaneInput] = [:]
     var latestDepthGrid: [Float] = []
     var latestCameraTransform = matrix_identity_float4x4
@@ -95,8 +96,12 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
 
     func updateViewportSize(_ size: CGSize) {
         guard size.width > 10, size.height > 10 else { return }
+        let orient = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.interfaceOrientation }
+            .first ?? (size.width > size.height ? .landscapeRight : .portrait)
         bridge.lock.lock()
         bridge.viewportSize = size
+        bridge.interfaceOrientation = orient
         bridge.lock.unlock()
     }
 
@@ -259,12 +264,14 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         let camT = bridge.latestCameraTransform
         let intr = bridge.latestIntrinsics
         let planes = Array(bridge.latestPlanes.values)
+        let uiOrient = bridge.interfaceOrientation
         bridge.lock.unlock()
 
+        let portraitPt = WallArtAnalyzer.viewportToPortraitNormalized(normalizedPoint, orientation: uiOrient)
         let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
         let ray = WallArtAnalyzer.rayDirectionPortraitNormalized(
-            nx: normalizedPoint.x,
-            ny: normalizedPoint.y,
+            nx: portraitPt.x,
+            ny: portraitPt.y,
             fxNorm: intr.fx,
             fyNorm: intr.fy,
             cxNorm: intr.cx,
@@ -276,13 +283,13 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
 
         // 1. Sample LiDAR depth at the dragged normalized screen point if valid
         if grid.count >= gridWidth * gridHeight {
-            let gx = min(gridWidth - 1, max(0, Int((normalizedPoint.x * Float(gridWidth)).rounded(.down))))
-            let gy = min(gridHeight - 1, max(0, Int((normalizedPoint.y * Float(gridHeight)).rounded(.down))))
+            let gx = min(gridWidth - 1, max(0, Int((portraitPt.x * Float(gridWidth)).rounded(.down))))
+            let gy = min(gridHeight - 1, max(0, Int((portraitPt.y * Float(gridHeight)).rounded(.down))))
             let d = grid[gy * gridWidth + gx]
             if d.isFinite && d > 0.14 && d < 6.0 {
                 resolvedWorld = WallArtAnalyzer.unprojectPortraitNormalized(
-                    nx: normalizedPoint.x,
-                    ny: normalizedPoint.y,
+                    nx: portraitPt.x,
+                    ny: portraitPt.y,
                     depthMeters: d,
                     fxNorm: intr.fx,
                     fyNorm: intr.fy,
@@ -593,6 +600,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         // 1. Always keep pins, locked shapes & live target projected smoothly to actual 2D portrait viewport
         bridge.lock.lock()
         let vpSize = bridge.viewportSize
+        let uiOrient = bridge.interfaceOrientation
         let pinsToProject = bridge.pinnedIDsAndPositions
         let lockedToProject = bridge.lockedSnapshots
         let targetCornersToProject = bridge.latestTargetWorldCorners
@@ -610,7 +618,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
 
         var projectedPins: [UUID: SIMD2<Float>] = [:]
         for item in pinsToProject {
-            let p = cam.projectPoint(item.worldPos, orientation: .portrait, viewportSize: vpSize)
+            let p = cam.projectPoint(item.worldPos, orientation: uiOrient, viewportSize: vpSize)
             if p.x.isFinite && p.y.isFinite {
                 projectedPins[item.id] = SIMD2<Float>(Float(p.x) * invW, Float(p.y) * invH)
             }
@@ -621,14 +629,14 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             let corners = item.measurement.worldCorners
             guard corners.count == 4 else { continue }
             projectedLocked[item.id] = corners.map { wp in
-                let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+                let sp = cam.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
                 return SIMD2<Float>(Float(sp.x) * invW, Float(sp.y) * invH)
             }
         }
 
         let projectedTargetCorners: [SIMD2<Float>]? = (targetCornersToProject.count == 4)
             ? targetCornersToProject.map { wp in
-                let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+                let sp = cam.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
                 return SIMD2<Float>(Float(sp.x) * invW, Float(sp.y) * invH)
             }
             : nil
@@ -636,7 +644,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         let projectedSceneFeatures: [[SIMD2<Float>]] = sceneFeatureCornersToProject.map { corners in
             guard corners.count == 4 else { return [] }
             return corners.map { wp in
-                let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+                let sp = cam.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
                 return SIMD2<Float>(Float(sp.x) * invW, Float(sp.y) * invH)
             }
         }
@@ -707,14 +715,14 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
 
         // Fuse with ARKit classified plane hit (works on ALL iPhones, LiDAR and standard ARKit)
         if target?.kind != .doorway,
-           let planeHit = raycastPlaneHit(planes: planes, cameraTransform: camT, cam: cam, vpSize: vpSize) {
+           let planeHit = raycastPlaneHit(planes: planes, cameraTransform: camT, cam: cam, vpSize: vpSize, orientation: uiOrient) {
             target = planeHit
         }
 
         // Project depth-based target worldCorners through ARCamera with actual viewportSize
         if var t = target, t.worldCorners.count == 4 {
             t.cornerScreenPoints = t.worldCorners.map { wp in
-                let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+                let sp = cam.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
                 return SIMD2<Float>(Float(sp.x) * invW, Float(sp.y) * invH)
             }
             target = t
@@ -742,7 +750,8 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             primaryTarget: target,
             cameraTransform: camT,
             cam: cam,
-            vpSize: vpSize
+            vpSize: vpSize,
+            orientation: uiOrient
         )
 
         bridge.lock.lock()
@@ -775,7 +784,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
             var reprojected = held
             if held.worldCorners.count == 4 {
                 reprojected.cornerScreenPoints = held.worldCorners.map { wp in
-                    let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+                    let sp = cam.projectPoint(wp, orientation: uiOrient, viewportSize: vpSize)
                     return SIMD2<Float>(Float(sp.x) * invW, Float(sp.y) * invH)
                 }
             }
@@ -856,7 +865,8 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         primaryTarget: LiveTargetMeasurement?,
         cameraTransform: simd_float4x4,
         cam: ARCamera,
-        vpSize: CGSize
+        vpSize: CGSize,
+        orientation: UIInterfaceOrientation
     ) -> [LiveTargetMeasurement] {
         let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
         let camForward = -SIMD3<Float>(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
@@ -874,7 +884,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
                 continue
             }
 
-            let feat = buildPlaneMeasurement(plane: p, distance: dist, cam: cam, vpSize: vpSize)
+            let feat = buildPlaneMeasurement(plane: p, distance: dist, cam: cam, vpSize: vpSize, orientation: orientation)
             if feat.cornerScreenPoints.contains(where: { $0.x >= 0.02 && $0.x <= 0.98 && $0.y >= 0.05 && $0.y <= 0.92 }) {
                 candidates.append((dist, feat))
             }
@@ -887,7 +897,8 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         planes: [MeasuredPlaneInput],
         cameraTransform: simd_float4x4,
         cam: ARCamera,
-        vpSize: CGSize
+        vpSize: CGSize,
+        orientation: UIInterfaceOrientation
     ) -> LiveTargetMeasurement? {
         let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
         let camForward = -SIMD3<Float>(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
@@ -912,14 +923,15 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         }
 
         guard let plane = bestPlane else { return nil }
-        return buildPlaneMeasurement(plane: plane, distance: bestT, cam: cam, vpSize: vpSize)
+        return buildPlaneMeasurement(plane: plane, distance: bestT, cam: cam, vpSize: vpSize, orientation: orientation)
     }
 
     nonisolated private func buildPlaneMeasurement(
         plane: MeasuredPlaneInput,
         distance: Float,
         cam: ARCamera,
-        vpSize: CGSize
+        vpSize: CGSize,
+        orientation: UIInterfaceOrientation
     ) -> LiveTargetMeasurement {
         let kind: LiveTargetKind
         let label: String
@@ -962,7 +974,7 @@ final class LiveBlueprintMeasureManager: NSObject, ObservableObject, ARSessionDe
         let invW = Float(1.0 / max(1.0, vpSize.width))
         let invH = Float(1.0 / max(1.0, vpSize.height))
         let corners2D: [SIMD2<Float>] = cWorlds.map { wp in
-            let sp = cam.projectPoint(wp, orientation: .portrait, viewportSize: vpSize)
+            let sp = cam.projectPoint(wp, orientation: orientation, viewportSize: vpSize)
             return SIMD2<Float>(Float(sp.x) * invW, Float(sp.y) * invH)
         }
         let tiltDeg = acosf(min(1.0, abs(plane.normal.y))) * (180.0 / Float.pi)

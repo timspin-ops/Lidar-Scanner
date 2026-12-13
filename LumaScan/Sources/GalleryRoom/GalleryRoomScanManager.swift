@@ -15,6 +15,7 @@ private final class GalleryRoomScanBridge: @unchecked Sendable {
 @MainActor
 final class GalleryRoomScanManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var detectedWallCount: Int = 0
+    @Published private(set) var detectedObstructionCount: Int = 0
     @Published private(set) var estimatedWidthMeters: Float = 0
     @Published private(set) var estimatedLengthMeters: Float = 0
     @Published private(set) var estimatedCeilingMeters: Float = 2.65
@@ -67,15 +68,18 @@ final class GalleryRoomScanManager: NSObject, ObservableObject, ARSessionDelegat
         let wallPlanesCount = planes.filter { abs($0.normal.y) < 0.38 }.count
         if wallPlanesCount == 0 {
             detectedWallCount = 0
+            detectedObstructionCount = 0
             estimatedWidthMeters = 0
             estimatedLengthMeters = 0
             statusMessage = "Pan smoothly across walls to lock room planes"
         } else {
             detectedWallCount = preview.walls.count
+            detectedObstructionCount = preview.obstructions.count
             estimatedWidthMeters = preview.boundingWidthMeters
             estimatedLengthMeters = preview.boundingLengthMeters
             estimatedCeilingMeters = preview.ceilingHeightMeters
-            statusMessage = "\(preview.walls.count) clean flat walls ready · tap Build Clean Room"
+            let obsSuffix = preview.obstructions.isEmpty ? "" : " · \(preview.obstructions.count) furniture shape(s)"
+            statusMessage = "\(preview.walls.count) clean flat walls ready\(obsSuffix) · tap Build Clean Room"
         }
     }
 
@@ -155,9 +159,32 @@ final class GalleryRoomScanManager: NSObject, ObservableObject, ARSessionDelegat
             if let plane = a as? ARPlaneAnchor {
                 let c4 = plane.transform * SIMD4<Float>(plane.center.x, plane.center.y, plane.center.z, 1.0)
                 let norm = simd_normalize(SIMD3<Float>(plane.transform.columns.1.x, plane.transform.columns.1.y, plane.transform.columns.1.z))
-                let cls: UInt8 = abs(norm.y) > 0.75
-                    ? (norm.y > 0 ? MeshSemanticClass.floor.rawValue : MeshSemanticClass.ceiling.rawValue)
-                    : MeshSemanticClass.wall.rawValue
+                let cls: UInt8
+                switch plane.classification {
+                case .floor:
+                    cls = MeshSemanticClass.floor.rawValue
+                case .ceiling:
+                    cls = MeshSemanticClass.ceiling.rawValue
+                case .table:
+                    cls = MeshSemanticClass.table.rawValue
+                case .seat:
+                    cls = MeshSemanticClass.seat.rawValue
+                case .door:
+                    cls = MeshSemanticClass.door.rawValue
+                case .window:
+                    cls = MeshSemanticClass.window.rawValue
+                case .wall:
+                    cls = MeshSemanticClass.wall.rawValue
+                default:
+                    // Leave upward horizontal surfaces unclassified so tables/stools don't masquerade as the floor
+                    if norm.y < -0.75 {
+                        cls = MeshSemanticClass.ceiling.rawValue
+                    } else if abs(norm.y) <= 0.75 {
+                        cls = MeshSemanticClass.wall.rawValue
+                    } else {
+                        cls = MeshSemanticClass.none.rawValue
+                    }
+                }
                 updates.append(
                     MeasuredPlaneInput(
                         id: plane.identifier,

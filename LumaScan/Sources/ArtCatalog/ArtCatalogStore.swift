@@ -73,6 +73,13 @@ final class ArtCatalogStore {
         saveDocument(doc)
     }
 
+    func deleteRoom(_ roomName: String) {
+        var doc = loadDocument()
+        doc.items.removeAll { $0.roomName == roomName }
+        doc.walls.removeAll { $0.roomName == roomName }
+        saveDocument(doc)
+    }
+
     @discardableResult
     func mergeSession(
         items: [CatalogArtworkItem],
@@ -106,19 +113,19 @@ final class ArtCatalogStore {
     }
 
     private func downsampledJPEGData(for image: UIImage) -> Data? {
-        let maxDim: CGFloat = 1500
+        let maxDim: CGFloat = 2400
         let w = image.size.width
         let h = image.size.height
-        guard w > 0, h > 0 else { return image.jpegData(compressionQuality: 0.88) }
+        guard w > 0, h > 0 else { return image.jpegData(compressionQuality: 0.92) }
         let scale = min(1.0, maxDim / max(w, h))
         if scale >= 0.999 {
-            return image.jpegData(compressionQuality: 0.88)
+            return image.jpegData(compressionQuality: 0.92)
         }
         let target = CGSize(width: (w * scale).rounded(), height: (h * scale).rounded())
         let renderer = UIGraphicsImageRenderer(size: target)
         let resized = renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: target))
         }
-        return resized.jpegData(compressionQuality: 0.88)
+        return resized.jpegData(compressionQuality: 0.92)
     }
 }

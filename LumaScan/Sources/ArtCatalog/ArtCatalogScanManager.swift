@@ -54,10 +54,11 @@ private final class CatalogScanBridge: @unchecked Sendable {
     let lock = NSLock()
     var isVisionBusy = false
     var forceCaptureRequested = false
+    var pendingTapMarkNorm: SIMD2<Float>? = nil
     var lastAnalyzeTimestamp: TimeInterval = 0
     var minArtSizeMeters: Float = 0.1524
     var unit: ArtMeasurementUnit = .inches
-    var roomName: String = "Gallery Scan"
+    var roomName: String = "Main Room"
     var viewportSize = CGSize(width: 390, height: 844)
     var interfaceOrientation: UIInterfaceOrientation = .portrait
     var latestPlanes: [UUID: MeasuredPlaneInput] = [:]
@@ -80,6 +81,7 @@ private struct CatalogVisionPacket: @unchecked Sendable {
     let minDimensionMeters: Float
     let unit: ArtMeasurementUnit
     let roomName: String
+    let tapMarkNorm: SIMD2<Float>?
     let forceCapture: Bool
 }
 
@@ -99,12 +101,13 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
             bridge.lock.unlock()
         }
     }
-    @Published var autoCaptureEnabled: Bool = true
+    @Published private(set) var isPaused: Bool = false
+    @Published private(set) var hasStartedSession: Bool = false
+    @Published private(set) var isLiDARActive: Bool = false
     @Published private(set) var capturedEntries: [CapturedWalkEntry] = []
     @Published private(set) var wallSegments: [CatalogWallSegment] = []
     @Published private(set) var liveBoxes: [LiveCatalogBox] = []
     @Published private(set) var statusBanner: String?
-    @Published private(set) var trackingHint: String = "Walk slowly along walls — artworks auto-capture & crop"
 
     let arSession = ARSession()
     nonisolated private let bridge = CatalogScanBridge()
@@ -122,29 +125,95 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
         arSession.delegate = self
     }
 
+    private func buildARConfiguration() -> ARWorldTrackingConfiguration {
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.vertical, .horizontal]
+        // Automatically engage LiDAR when supported; seamlessly fall back to ARKit planes + feature points
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            config.frameSemantics.insert(.smoothedSceneDepth)
+            isLiDARActive = true
+        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+            isLiDARActive = true
+        } else {
+            isLiDARActive = false
+        }
+        return config
+    }
+
     func start() {
         UIApplication.shared.isIdleTimerDisabled = true
         #if !targetEnvironment(simulator)
-        guard ARWorldTrackingConfiguration.isSupported else {
-            trackingHint = "ARKit unavailable on this device"
-            return
+        guard ARWorldTrackingConfiguration.isSupported else { return }
+        let config = buildARConfiguration()
+        if hasStartedSession {
+            arSession.run(config) // Resume seamlessly without wiping anchors
+        } else {
+            arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
+            hasStartedSession = true
         }
-        let config = ARWorldTrackingConfiguration()
-        config.planeDetection = [.vertical, .horizontal]
-        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
-            config.frameSemantics.insert(.smoothedSceneDepth)
-        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-            config.frameSemantics.insert(.sceneDepth)
-        }
-        arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
+        isPaused = false
         #else
-        seedSimulatorWalkPreview()
+        if !hasStartedSession {
+            seedSimulatorWalkPreview()
+            hasStartedSession = true
+        }
+        isPaused = false
         #endif
+    }
+
+    func pauseScan() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        arSession.pause()
+        isPaused = true
+        liveBoxes = []
+        showToast("Scan paused — tap Resume to continue")
+    }
+
+    func resumeScan() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        #if !targetEnvironment(simulator)
+        guard ARWorldTrackingConfiguration.isSupported else { return }
+        let config = buildARConfiguration()
+        arSession.run(config) // Keep tracked walls & world alignment intact
+        #endif
+        isPaused = false
+        showToast("Resumed scanning \(roomName)")
     }
 
     func stop() {
         UIApplication.shared.isIdleTimerDisabled = false
         arSession.pause()
+        isPaused = true
+    }
+
+    func seedExistingWalls(_ existingWalls: [CatalogWallSegment], forRoom room: String) {
+        let roomWalls = existingWalls.filter { $0.roomName == room }
+        guard !roomWalls.isEmpty else { return }
+        bridge.lock.lock()
+        if bridge.wallClusters.isEmpty {
+            bridge.wallClusters = roomWalls.map { w in
+                let d = w.end2D - w.start2D
+                let len = max(0.35, simd_length(d))
+                let tan2 = d / len
+                let n2 = simd_length(w.normal2D) > 1e-4 ? simd_normalize(w.normal2D) : SIMD2<Float>(-tan2.y, tan2.x)
+                let t0 = simd_dot(w.start2D, tan2)
+                let t1 = simd_dot(w.end2D, tan2)
+                let off = simd_dot(w.center2D, n2)
+                return LiveWallCluster(
+                    id: w.id,
+                    label: w.label,
+                    normal2D: n2,
+                    tangent2D: tan2,
+                    offsetSum: off * len,
+                    weightSum: len,
+                    tMin: min(t0, t1),
+                    tMax: max(t0, t1)
+                )
+            }
+            wallSegments = bridge.wallClusters.map { $0.toSegment(roomName: room) }
+        }
+        bridge.lock.unlock()
     }
 
     func updateViewportSize(_ size: CGSize) {
@@ -158,11 +227,29 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
         bridge.lock.unlock()
     }
 
+    func markArtwork(at normalizedPoint: SIMD2<Float>) {
+        if isPaused {
+            resumeScan()
+        }
+        bridge.lock.lock()
+        bridge.pendingTapMarkNorm = normalizedPoint
+        bridge.lock.unlock()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
     func captureBestVisibleNow() {
+        if isPaused {
+            resumeScan()
+        }
         bridge.lock.lock()
         bridge.forceCaptureRequested = true
         bridge.lock.unlock()
-        showToast("Capturing clearest visible frame...")
+        showToast("Marking artwork...")
+    }
+
+    func updateSessionEntry(_ updated: CatalogArtworkItem) {
+        guard let idx = capturedEntries.firstIndex(where: { $0.id == updated.id }) else { return }
+        capturedEntries[idx].item = updated
     }
 
     func removeSessionCapture(_ id: UUID) {
@@ -202,7 +289,7 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
         return finalItems.count
     }
 
-    // MARK: - Wall Clustering & Quality Scoring (Pure Logic, Tested)
+    // MARK: - Wall Clustering & Quality Scoring
 
     nonisolated static func wallLabel(forIndex index: Int) -> String {
         let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
@@ -232,7 +319,7 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
 
         for idx in 0..<clusters.count {
             let dot = simd_dot(clusters[idx].normal2D, n2)
-            guard dot > 0.88 else { continue } // same facing direction
+            guard dot > 0.88 else { continue }
             let offsetDiff = abs(clusters[idx].averageOffset - simd_dot(c2, clusters[idx].normal2D))
             guard offsetDiff < 0.40 else { continue }
 
@@ -273,10 +360,8 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
         screenCornersPortrait: [SIMD2<Float>],
         confidence: Float
     ) -> Float {
-        // 1. Frontality: straight-on (camForward opposing wallNormal) scores highest
         let facing = max(0.0, min(1.0, simd_dot(-simd_normalize(camForward), simd_normalize(wallNormal))))
 
-        // 2. Margin score: penalize frames clipped close to camera borders
         var marginScore: Float = 1.0
         for pt in screenCornersPortrait {
             let minEdge = min(min(pt.x, 1.0 - pt.x), min(pt.y, 1.0 - pt.y))
@@ -285,7 +370,6 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
             }
         }
 
-        // 3. Ideal viewing distance: 0.75m - 2.6m
         let distScore: Float
         if distance >= 0.75 && distance <= 2.6 {
             distScore = 1.0
@@ -295,12 +379,11 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
             distScore = max(0.2, 1.0 - (distance - 2.6) / 3.0)
         }
 
-        // 4. Visual size & Vision confidence
         let confScore = max(0.0, min(1.0, confidence))
         return 0.45 * facing + 0.25 * marginScore + 0.15 * distScore + 0.15 * confScore
     }
 
-    // MARK: - Perspective Rectification & Cropping
+    // MARK: - High-Resolution Perspective Cropping
 
     nonisolated private func cropPerspectiveArtwork(
         from pixelBuffer: CVPixelBuffer,
@@ -310,11 +393,15 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
         let extent = baseCI.extent
         guard extent.width > 64, extent.height > 64 else { return nil }
 
-        func toCIPoint(_ norm: CGPoint) -> CIVector {
-            CIVector(
-                x: extent.origin.x + norm.x * extent.width,
-                y: extent.origin.y + norm.y * extent.height
-            )
+        // Inset corners slightly toward center (0.8%) to exclude surrounding wall edge
+        let cx = (observation.topLeft.x + observation.topRight.x + observation.bottomRight.x + observation.bottomLeft.x) * 0.25
+        let cy = (observation.topLeft.y + observation.topRight.y + observation.bottomRight.y + observation.bottomLeft.y) * 0.25
+        func toCIPoint(_ pt: CGPoint) -> CIVector {
+            let tx = cx + (pt.x - cx) * 0.992
+            let ty = cy + (pt.y - cy) * 0.992
+            let px = max(extent.minX, min(extent.maxX, extent.origin.x + tx * extent.width))
+            let py = max(extent.minY, min(extent.maxY, extent.origin.y + ty * extent.height))
+            return CIVector(x: px, y: py)
         }
 
         guard let filter = CIFilter(name: "CIPerspectiveCorrection") else { return nil }
@@ -325,9 +412,29 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
         filter.setValue(toCIPoint(observation.bottomLeft), forKey: "inputBottomLeft")
 
         guard let output = filter.outputImage else { return nil }
-        let outExtent = output.extent
-        guard outExtent.width >= 40, outExtent.height >= 40,
+        let outExtent = output.extent.intersection(CGRect(origin: output.extent.origin, size: CGSize(width: 4096, height: 4096)))
+        guard outExtent.width >= 60, outExtent.height >= 60,
               let cgImage = ciContext.createCGImage(output, from: outExtent) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
+    }
+
+    nonisolated private func cropFallbackRegion(
+        from pixelBuffer: CVPixelBuffer,
+        portraitCenterTopLeft: SIMD2<Float>
+    ) -> UIImage? {
+        let baseCI = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+        let extent = baseCI.extent
+        guard extent.width > 120, extent.height > 120 else { return nil }
+
+        let cropW = extent.width * 0.44
+        let cropH = cropW * 1.25
+        let cx = extent.origin.x + CGFloat(portraitCenterTopLeft.x) * extent.width
+        let cy = extent.origin.y + CGFloat(1.0 - portraitCenterTopLeft.y) * extent.height
+        let rect = CGRect(x: cx - cropW * 0.5, y: cy - cropH * 0.5, width: cropW, height: cropH).intersection(extent)
+        guard rect.width >= 80, rect.height >= 80,
+              let cgImage = ciContext.createCGImage(baseCI, from: rect) else {
             return nil
         }
         return UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
@@ -398,13 +505,16 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
 
         bridge.lock.lock()
         let force = bridge.forceCaptureRequested
-        let shouldRun = !bridge.isVisionBusy && (force || (frame.timestamp - bridge.lastAnalyzeTimestamp) >= 0.22)
+        let tapNorm = bridge.pendingTapMarkNorm
+        let hasUserTrigger = force || (tapNorm != nil)
+        let shouldRun = !bridge.isVisionBusy && (hasUserTrigger || (frame.timestamp - bridge.lastAnalyzeTimestamp) >= 0.20)
         guard shouldRun else {
             bridge.lock.unlock()
             return
         }
         bridge.isVisionBusy = true
         bridge.forceCaptureRequested = false
+        bridge.pendingTapMarkNorm = nil
         bridge.lastAnalyzeTimestamp = frame.timestamp
         if !sampledFeatures.isEmpty {
             bridge.latestFeaturePoints = sampledFeatures
@@ -439,6 +549,7 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
             minDimensionMeters: minDim,
             unit: curUnit,
             roomName: rName,
+            tapMarkNorm: tapNorm,
             forceCapture: force
         )
 
@@ -455,22 +566,29 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
         }
 
         let request = VNDetectRectanglesRequest()
-        request.maximumObservations = 8
-        request.minimumConfidence = 0.72
-        request.minimumSize = 0.08
-        request.minimumAspectRatio = 0.28
-        request.quadratureTolerance = 16.0
+        request.maximumObservations = 10
+        request.minimumConfidence = 0.68
+        request.minimumSize = 0.07
+        request.minimumAspectRatio = 0.25
+        request.quadratureTolerance = 18.0
 
         let handler = VNImageRequestHandler(cvPixelBuffer: packet.pixelBuffer, orientation: .right, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let observations = request.results,
-              !observations.isEmpty else {
-            Task { @MainActor [weak self] in self?.liveBoxes = [] }
-            return
-        }
+        let observations: [VNRectangleObservation] = ((try? handler.perform([request])) != nil) ? (request.results ?? []) : []
 
         let camForward = -SIMD3<Float>(packet.cameraTransform.columns.2.x, packet.cameraTransform.columns.2.y, packet.cameraTransform.columns.2.z)
+
+        struct Candidate {
+            let obs: VNRectangleObservation
+            let art: DetectedArtwork
+            let screenCorners: [SIMD2<Float>]
+            let quality: Float
+            let wallLabel: String
+            let existingID: UUID?
+        }
+
+        var candidates: [Candidate] = []
         var overlayBoxes: [LiveCatalogBox] = []
+        var updatedSegmentsCache: [CatalogWallSegment]?
 
         for obs in observations {
             let vRect = VisionRectInput(
@@ -492,7 +610,7 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
                 cyNorm: packet.intrinsics.cy,
                 cameraTransform: packet.cameraTransform,
                 timestamp: packet.timestamp,
-                minDimensionMeters: packet.minDimensionMeters,
+                minDimensionMeters: (packet.tapMarkNorm != nil) ? 0.06 : packet.minDimensionMeters,
                 featurePoints: packet.featurePoints
             )
             guard let art = measured.first, art.worldCorners.count == 4 else { continue }
@@ -520,11 +638,21 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
                 normal: art.worldNormal,
                 halfWidth: max(0.3, art.widthMeters * 0.6)
             )
-            let updatedSegments = bridge.wallClusters.map { $0.toSegment(roomName: packet.roomName) }
-            let existingIdx = bridge.capturedItems.firstIndex { simd_length($0.worldCenter - art.worldCenter) < 0.30 }
+            updatedSegmentsCache = bridge.wallClusters.map { $0.toSegment(roomName: packet.roomName) }
+            let existingIdx = bridge.capturedItems.firstIndex { simd_length($0.worldCenter - art.worldCenter) < 0.28 }
             let existingID = existingIdx.map { bridge.capturedItems[$0].id }
-            let existingQual = existingIdx.map { bridge.capturedItems[$0].quality } ?? 0
             bridge.lock.unlock()
+
+            candidates.append(
+                Candidate(
+                    obs: obs,
+                    art: art,
+                    screenCorners: screenCorners,
+                    quality: quality,
+                    wallLabel: wallName,
+                    existingID: existingID
+                )
+            )
 
             overlayBoxes.append(
                 LiveCatalogBox(
@@ -533,63 +661,150 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
                     isCaptured: existingID != nil
                 )
             )
+        }
 
-            let minThresh: Float = packet.forceCapture ? 0.28 : 0.48
-            let shouldSaveNew = (existingID == nil && quality >= minThresh)
-            let shouldUpgrade = (existingID != nil && quality > existingQual + 0.06)
-
-            if shouldSaveNew || shouldUpgrade {
-                guard let cropped = cropPerspectiveArtwork(from: packet.pixelBuffer, observation: obs) else { continue }
-                let entryID = existingID ?? UUID()
-                let pos2D = SIMD2<Float>(art.worldCenter.x, art.worldCenter.z)
-
-                bridge.lock.lock()
-                if let idx = bridge.capturedItems.firstIndex(where: { $0.id == entryID }) {
-                    bridge.capturedItems[idx] = (entryID, art.worldCenter, quality)
-                } else {
-                    bridge.capturedItems.append((entryID, art.worldCenter, quality))
+        // Strict tap-to-mark: only save when the user taps an artwork (or explicitly presses Capture Now)
+        if let tapNorm = packet.tapMarkNorm {
+            let hit = candidates.first(where: { WallArtAnalyzer.pointInQuad(tapNorm, quad: $0.screenCorners) })
+                ?? candidates.min(by: { a, b in
+                    let ca = a.screenCorners.reduce(.zero, +) / 4.0
+                    let cb = b.screenCorners.reduce(.zero, +) / 4.0
+                    return simd_length(ca - tapNorm) < simd_length(cb - tapNorm)
+                }).flatMap { cand -> Candidate? in
+                    let c = cand.screenCorners.reduce(.zero, +) / 4.0
+                    return simd_length(c - tapNorm) <= 0.18 ? cand : nil
                 }
-                bridge.lock.unlock()
 
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.wallSegments = updatedSegments
-                    if !self.autoCaptureEnabled && !packet.forceCapture { return }
-                    if let idx = self.capturedEntries.firstIndex(where: { $0.id == entryID }) {
-                        self.capturedEntries[idx].image = cropped
-                        self.capturedEntries[idx].item.widthMeters = art.widthMeters
-                        self.capturedEntries[idx].item.heightMeters = art.heightMeters
-                        self.capturedEntries[idx].item.wallLabel = wallName
-                        self.capturedEntries[idx].item.captureQualityScore = quality
-                        self.capturedEntries[idx].worldCenter = art.worldCenter
-                    } else {
-                        let newItem = CatalogArtworkItem(
-                            id: entryID,
-                            title: "Artwork \(self.capturedEntries.count + 1)",
-                            artistOrNotes: "",
-                            roomName: packet.roomName,
-                            wallLabel: wallName,
-                            widthMeters: art.widthMeters,
-                            heightMeters: art.heightMeters,
-                            mapPosition2D: pos2D,
-                            captureQualityScore: quality,
-                            createdAt: Date(),
-                            source: "Walk Scan"
-                        )
-                        self.capturedEntries.insert(
-                            CapturedWalkEntry(id: entryID, item: newItem, worldCenter: art.worldCenter, image: cropped),
-                            at: 0
-                        )
-                        self.showToast("Captured on \(wallName) · \(self.unit.formatDimensions(width: art.widthMeters, height: art.heightMeters))")
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    }
+            if let picked = hit, let cropped = cropPerspectiveArtwork(from: packet.pixelBuffer, observation: picked.obs) {
+                storeMarkedArtwork(
+                    entryID: picked.existingID ?? UUID(),
+                    worldCenter: picked.art.worldCenter,
+                    widthMeters: picked.art.widthMeters,
+                    heightMeters: picked.art.heightMeters,
+                    wallLabel: picked.wallLabel,
+                    quality: picked.quality,
+                    image: cropped,
+                    packet: packet,
+                    segments: updatedSegmentsCache
+                )
+            } else {
+                // Fallback direct crop around tap even if no crisp rectangle edges were found
+                let portraitTap = WallArtAnalyzer.viewportToPortraitNormalized(tapNorm, orientation: packet.interfaceOrientation)
+                if let cropped = cropFallbackRegion(from: packet.pixelBuffer, portraitCenterTopLeft: portraitTap) {
+                    let camPos = SIMD3<Float>(packet.cameraTransform.columns.3.x, packet.cameraTransform.columns.3.y, packet.cameraTransform.columns.3.z)
+                    let ray = WallArtAnalyzer.rayDirectionPortraitNormalized(
+                        nx: portraitTap.x, ny: portraitTap.y,
+                        fxNorm: packet.intrinsics.fx, fyNorm: packet.intrinsics.fy,
+                        cxNorm: packet.intrinsics.cx, cyNorm: packet.intrinsics.cy,
+                        cameraTransform: packet.cameraTransform
+                    )
+                    let estCenter = camPos + ray * 1.6
+                    bridge.lock.lock()
+                    let wallName = Self.upsertWallCluster(clusters: &bridge.wallClusters, center: estCenter, normal: -ray, halfWidth: 0.4)
+                    let segs = bridge.wallClusters.map { $0.toSegment(roomName: packet.roomName) }
+                    bridge.lock.unlock()
+
+                    storeMarkedArtwork(
+                        entryID: UUID(),
+                        worldCenter: estCenter,
+                        widthMeters: 0.4064,
+                        heightMeters: 0.5080,
+                        wallLabel: wallName,
+                        quality: 0.72,
+                        image: cropped,
+                        packet: packet,
+                        segments: segs
+                    )
                 }
+            }
+        } else if packet.forceCapture {
+            if let best = candidates.filter({ $0.existingID == nil }).max(by: { $0.quality < $1.quality })
+                ?? candidates.max(by: { $0.quality < $1.quality }),
+               let cropped = cropPerspectiveArtwork(from: packet.pixelBuffer, observation: best.obs) {
+                storeMarkedArtwork(
+                    entryID: best.existingID ?? UUID(),
+                    worldCenter: best.art.worldCenter,
+                    widthMeters: best.art.widthMeters,
+                    heightMeters: best.art.heightMeters,
+                    wallLabel: best.wallLabel,
+                    quality: best.quality,
+                    image: cropped,
+                    packet: packet,
+                    segments: updatedSegmentsCache
+                )
             }
         }
 
         let boxesCopy = overlayBoxes
+        let segsCopy = updatedSegmentsCache
         Task { @MainActor [weak self] in
-            self?.liveBoxes = boxesCopy
+            guard let self else { return }
+            self.liveBoxes = boxesCopy
+            if let segsCopy {
+                self.wallSegments = segsCopy
+            }
+        }
+    }
+
+    nonisolated private func storeMarkedArtwork(
+        entryID: UUID,
+        worldCenter: SIMD3<Float>,
+        widthMeters: Float,
+        heightMeters: Float,
+        wallLabel: String,
+        quality: Float,
+        image: UIImage,
+        packet: CatalogVisionPacket,
+        segments: [CatalogWallSegment]?
+    ) {
+        let pos2D = SIMD2<Float>(worldCenter.x, worldCenter.z)
+        bridge.lock.lock()
+        if let idx = bridge.capturedItems.firstIndex(where: { $0.id == entryID }) {
+            bridge.capturedItems[idx] = (entryID, worldCenter, quality)
+        } else {
+            bridge.capturedItems.append((entryID, worldCenter, quality))
+        }
+        bridge.lock.unlock()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let segments {
+                self.wallSegments = segments
+            }
+            if let idx = self.capturedEntries.firstIndex(where: { $0.id == entryID }) {
+                self.capturedEntries[idx].image = image
+                self.capturedEntries[idx].item.widthMeters = widthMeters
+                self.capturedEntries[idx].item.heightMeters = heightMeters
+                self.capturedEntries[idx].item.wallLabel = wallLabel
+                self.capturedEntries[idx].item.captureQualityScore = quality
+                self.capturedEntries[idx].item.scannedAt = Date()
+                self.capturedEntries[idx].worldCenter = worldCenter
+                self.showToast("Updated \(self.capturedEntries[idx].item.title) on \(wallLabel)")
+            } else {
+                let now = Date()
+                let newItem = CatalogArtworkItem(
+                    id: entryID,
+                    title: "Artwork \(self.capturedEntries.count + 1)",
+                    artist: "",
+                    artworkDate: "",
+                    notes: "",
+                    roomName: packet.roomName,
+                    wallLabel: wallLabel,
+                    widthMeters: widthMeters,
+                    heightMeters: heightMeters,
+                    mapPosition2D: pos2D,
+                    captureQualityScore: quality,
+                    createdAt: now,
+                    scannedAt: now,
+                    source: "Walk Scan"
+                )
+                self.capturedEntries.insert(
+                    CapturedWalkEntry(id: entryID, item: newItem, worldCenter: worldCenter, image: image),
+                    at: 0
+                )
+                self.showToast("Marked on \(wallLabel) · \(packet.unit.formatDimensions(width: widthMeters, height: heightMeters))")
+            }
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         }
     }
 
@@ -640,7 +855,9 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
                 item: CatalogArtworkItem(
                     id: UUID(),
                     title: "Study in Ochre",
-                    artistOrNotes: "",
+                    artist: "Studio",
+                    artworkDate: "2024",
+                    notes: "",
                     roomName: roomName,
                     wallLabel: "Wall A",
                     widthMeters: 0.4064,
@@ -648,6 +865,7 @@ final class ArtCatalogScanManager: NSObject, ObservableObject, ARSessionDelegate
                     mapPosition2D: SIMD2<Float>(0, -1.5),
                     captureQualityScore: 0.88,
                     createdAt: Date(),
+                    scannedAt: Date(),
                     source: "Walk Scan"
                 ),
                 worldCenter: SIMD3<Float>(0, 1.4, -1.5),

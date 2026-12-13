@@ -22,17 +22,21 @@ final class ArtCatalogTests: XCTestCase {
         }
 
         let itemID = UUID()
+        let scanTime = Date(timeIntervalSince1970: 1_700_000_000)
         let item = CatalogArtworkItem(
             id: itemID,
             title: "Red Square",
-            artistOrNotes: "Studio",
+            artist: "M. Kline",
+            artworkDate: "2024",
+            notes: "North light wall",
             roomName: "Living Room",
             wallLabel: "Wall A",
             widthMeters: 0.40,
             heightMeters: 0.50,
             mapPosition2D: SIMD2<Float>(0, -1.8),
             captureQualityScore: 0.85,
-            createdAt: Date(),
+            createdAt: scanTime,
+            scannedAt: scanTime,
             source: "Walk Scan"
         )
         let wall = CatalogWallSegment(
@@ -46,15 +50,21 @@ final class ArtCatalogTests: XCTestCase {
 
         let saved = store.mergeSession(items: [item], images: [itemID: redImg], walls: [wall])
         XCTAssertEqual(saved.items.count, 1)
+        XCTAssertEqual(saved.items[0].artist, "M. Kline")
+        XCTAssertEqual(saved.items[0].artworkDate, "2024")
+        XCTAssertEqual(saved.items[0].notes, "North light wall")
+        XCTAssertEqual(saved.items[0].scannedAt.timeIntervalSince1970, 1_700_000_000, accuracy: 1.0)
         XCTAssertEqual(saved.walls.count, 1)
         XCTAssertNotNil(store.loadImage(for: itemID))
 
-        // Swap photo in-place & confirm deletion removes JPEG cleanly
+        // Swap photo in-place & confirm deleteRoom removes items, walls & JPEG cleanly
         store.saveImage(blueImg, for: itemID, overwrite: true)
         XCTAssertNotNil(store.loadImage(for: itemID))
 
-        store.deleteItem(itemID)
-        XCTAssertTrue(store.loadDocument().items.isEmpty)
+        store.deleteRoom("Living Room")
+        let afterDelete = store.loadDocument()
+        XCTAssertTrue(afterDelete.items.isEmpty)
+        XCTAssertTrue(afterDelete.walls.isEmpty)
         let remainingJpgs = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension.lowercased() == "jpg" }
         XCTAssertTrue(remainingJpgs.isEmpty)
@@ -122,7 +132,9 @@ final class ArtCatalogTests: XCTestCase {
                 CatalogArtworkItem(
                     id: id,
                     title: "Work \(i + 1)",
-                    artistOrNotes: "Studio",
+                    artist: "Studio",
+                    artworkDate: "2024",
+                    notes: "",
                     roomName: "Gallery",
                     wallLabel: i < 3 ? "Wall A" : "Wall B",
                     widthMeters: 0.45,

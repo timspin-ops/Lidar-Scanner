@@ -21,7 +21,9 @@ struct CatalogWallSegment: Identifiable, Codable, Equatable, Sendable {
 struct CatalogArtworkItem: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     var title: String
-    var artistOrNotes: String
+    var artist: String
+    var artworkDate: String
+    var notes: String
     var roomName: String
     var wallLabel: String // e.g. "Wall A"
     var widthMeters: Float
@@ -29,7 +31,92 @@ struct CatalogArtworkItem: Identifiable, Codable, Equatable, Sendable {
     var mapPosition2D: SIMD2<Float>?
     var captureQualityScore: Float
     var createdAt: Date
+    var scannedAt: Date
     var source: String // "Walk Scan", "Photos", "Camera"
+
+    var artistOrNotes: String {
+        [artist, artworkDate, notes]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        artist: String = "",
+        artworkDate: String = "",
+        notes: String = "",
+        roomName: String,
+        wallLabel: String,
+        widthMeters: Float,
+        heightMeters: Float,
+        mapPosition2D: SIMD2<Float>? = nil,
+        captureQualityScore: Float,
+        createdAt: Date = Date(),
+        scannedAt: Date? = nil,
+        source: String
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.artworkDate = artworkDate
+        self.notes = notes
+        self.roomName = roomName
+        self.wallLabel = wallLabel
+        self.widthMeters = widthMeters
+        self.heightMeters = heightMeters
+        self.mapPosition2D = mapPosition2D
+        self.captureQualityScore = captureQualityScore
+        self.createdAt = createdAt
+        self.scannedAt = scannedAt ?? createdAt
+        self.source = source
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, artist, artworkDate, notes, artistOrNotes, roomName, wallLabel
+        case widthMeters, heightMeters, mapPosition2D, captureQualityScore
+        case createdAt, scannedAt, source
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        let decodedArtist = try c.decodeIfPresent(String.self, forKey: .artist)
+        let legacyNotes = try c.decodeIfPresent(String.self, forKey: .artistOrNotes) ?? ""
+        self.artist = decodedArtist ?? legacyNotes
+        self.artworkDate = try c.decodeIfPresent(String.self, forKey: .artworkDate) ?? ""
+        self.notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        self.roomName = try c.decode(String.self, forKey: .roomName)
+        self.wallLabel = try c.decode(String.self, forKey: .wallLabel)
+        self.widthMeters = try c.decode(Float.self, forKey: .widthMeters)
+        self.heightMeters = try c.decode(Float.self, forKey: .heightMeters)
+        self.mapPosition2D = try c.decodeIfPresent(SIMD2<Float>.self, forKey: .mapPosition2D)
+        self.captureQualityScore = try c.decodeIfPresent(Float.self, forKey: .captureQualityScore) ?? 0.8
+        let created = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.createdAt = created
+        self.scannedAt = try c.decodeIfPresent(Date.self, forKey: .scannedAt) ?? created
+        self.source = try c.decodeIfPresent(String.self, forKey: .source) ?? "Walk Scan"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(artist, forKey: .artist)
+        try c.encode(artworkDate, forKey: .artworkDate)
+        try c.encode(notes, forKey: .notes)
+        try c.encode(roomName, forKey: .roomName)
+        try c.encode(wallLabel, forKey: .wallLabel)
+        try c.encode(widthMeters, forKey: .widthMeters)
+        try c.encode(heightMeters, forKey: .heightMeters)
+        try c.encodeIfPresent(mapPosition2D, forKey: .mapPosition2D)
+        try c.encode(captureQualityScore, forKey: .captureQualityScore)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(scannedAt, forKey: .scannedAt)
+        try c.encode(source, forKey: .source)
+    }
 }
 
 struct ArtCatalogDocument: Codable, Equatable, Sendable {

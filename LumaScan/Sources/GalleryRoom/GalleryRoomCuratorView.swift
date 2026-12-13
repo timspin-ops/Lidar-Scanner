@@ -15,6 +15,7 @@ struct GallerySpacesHubView: View {
     @State private var editingSpace: GallerySpace?
     @State private var showRoomScanner = false
     @State private var showCustomRoomSheet = false
+    @State private var spacePendingDelete: GallerySpace?
 
     @State private var customName = "Main Gallery"
     @State private var customWidthFeet: Double = 14.0
@@ -87,6 +88,21 @@ struct GallerySpacesHubView: View {
             }
             .sheet(isPresented: $showCustomRoomSheet) {
                 customRoomSheet
+            }
+            .alert("Delete Room \"\(spacePendingDelete?.name ?? "")\"?", isPresented: Binding(
+                get: { spacePendingDelete != nil },
+                set: { if !$0 { spacePendingDelete = nil } }
+            )) {
+                Button("Delete Room", role: .destructive) {
+                    if let target = spacePendingDelete {
+                        store.deleteSpace(target.id)
+                        spaces.removeAll { $0.id == target.id }
+                    }
+                    spacePendingDelete = nil
+                }
+                Button("Cancel", role: .cancel) { spacePendingDelete = nil }
+            } message: {
+                Text("This permanently deletes the room geometry and its hung artwork layouts.")
             }
         }
         .preferredColorScheme(.light)
@@ -193,46 +209,59 @@ struct GallerySpacesHubView: View {
     private func spaceCard(_ space: GallerySpace) -> some View {
         let wFt = space.boundingWidthMeters * 3.28084
         let lFt = space.boundingLengthMeters * 3.28084
-        return Button {
-            editingSpace = space
-        } label: {
-            HStack(spacing: 14) {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(GalleryTheme.surfaceMuted)
-                    .frame(width: 48, height: 48)
-                    .overlay {
-                        Text("\(space.walls.count)W")
-                            .font(GalleryTheme.metric(14, weight: .bold))
+        return HStack(spacing: 10) {
+            Button {
+                editingSpace = space
+            } label: {
+                HStack(spacing: 14) {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(GalleryTheme.surfaceMuted)
+                        .frame(width: 48, height: 48)
+                        .overlay {
+                            Text("\(space.walls.count)W")
+                                .font(GalleryTheme.metric(14, weight: .bold))
+                                .foregroundStyle(GalleryTheme.ink)
+                        }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(space.name)
+                            .font(GalleryTheme.title(18, weight: .semibold))
                             .foregroundStyle(GalleryTheme.ink)
+                        Text(String(format: "%.1f' × %.1f' · %d artworks", wFt, lFt, space.artworks.count))
+                            .font(GalleryTheme.metric(12, weight: .medium))
+                            .foregroundStyle(GalleryTheme.inkSecondary)
                     }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(space.name)
-                        .font(GalleryTheme.title(18, weight: .semibold))
-                        .foregroundStyle(GalleryTheme.ink)
-                    Text(String(format: "%.1f' × %.1f' · %d artworks", wFt, lFt, space.artworks.count))
-                        .font(GalleryTheme.metric(12, weight: .medium))
+                    Spacer()
+
+                    Image(systemName: "chevron.right")
+                        .font(GalleryTheme.body(13, weight: .semibold))
                         .foregroundStyle(GalleryTheme.inkSecondary)
                 }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(GalleryTheme.body(13, weight: .semibold))
-                    .foregroundStyle(GalleryTheme.inkSecondary)
             }
-            .padding(14)
-            .background(GalleryTheme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(GalleryTheme.hairline, lineWidth: 1))
+            .buttonStyle(.plain)
+
+            Button {
+                spacePendingDelete = space
+            } label: {
+                Image(systemName: "trash")
+                    .font(GalleryTheme.body(14, weight: .semibold))
+                    .foregroundStyle(.red)
+                    .frame(width: 36, height: 36)
+                    .background(Color.red.opacity(0.08))
+                    .clipShape(Circle())
+            }
+            .accessibilityLabel("Delete \(space.name)")
         }
-        .buttonStyle(.plain)
+        .padding(14)
+        .background(GalleryTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(GalleryTheme.hairline, lineWidth: 1))
         .contextMenu {
             Button(role: .destructive) {
-                store.deleteSpace(space.id)
-                spaces.removeAll { $0.id == space.id }
+                spacePendingDelete = space
             } label: {
-                Label("Delete Space", systemImage: "trash")
+                Label("Delete Room", systemImage: "trash")
             }
         }
     }

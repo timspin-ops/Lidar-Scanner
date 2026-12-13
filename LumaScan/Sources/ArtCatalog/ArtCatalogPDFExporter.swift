@@ -273,7 +273,7 @@ enum ArtCatalogPDFExporter {
         textY += compact ? 13 : 15
 
         let loc = item.artistOrNotes.isEmpty
-            ? "\(item.roomName) · \(item.wallLabel)"
+            ? "\(item.roomName) · \(item.wallLabel) · Scanned \(item.scannedAt.formatted(date: .abbreviated, time: .omitted))"
             : "\(item.roomName) · \(item.wallLabel) · \(item.artistOrNotes)"
         drawText(loc, at: CGPoint(x: rect.minX + 2, y: textY), font: subFont, color: mutedInk, maxWidth: rect.width - 4)
     }

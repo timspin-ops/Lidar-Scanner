@@ -14,11 +14,14 @@ struct ArtCatalogView: View {
     @State private var showWallMapCard = true
 
     @State private var showWalkScanner = false
+    @State private var walkInitialRoom: String = "Main Room"
+    @State private var viewerSelectionID: UUID?
     @State private var editingItem: CatalogArtworkItem?
     @State private var showExportSheet = false
     @State private var showPhotoLibraryAdd = false
     @State private var showCameraAdd = false
     @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var roomPendingDelete: String?
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -26,7 +29,7 @@ struct ArtCatalogView: View {
     ]
 
     private var roomNames: [String] {
-        let names = Set(document.items.map(\.roomName).filter { !$0.isEmpty })
+        let names = Set(document.items.map(\.roomName).filter { !$0.isEmpty } + document.walls.map(\.roomName).filter { !$0.isEmpty })
         return ["All"] + names.sorted()
     }
 
@@ -54,6 +57,10 @@ struct ArtCatalogView: View {
                             roomFilterStrip
                         }
 
+                        if selectedRoomFilter != "All" {
+                            selectedRoomActionsBar(room: selectedRoomFilter)
+                        }
+
                         if showWallMapCard && (!filteredWalls.isEmpty || filteredItems.contains(where: { $0.mapPosition2D != nil })) {
                             wallMapPreviewCard
                         }
@@ -75,10 +82,32 @@ struct ArtCatalogView: View {
             .toolbar(.hidden, for: .navigationBar)
             .onAppear(perform: reloadCatalog)
             .fullScreenCover(isPresented: $showWalkScanner) {
-                ArtCatalogWalkScanView(store: store) {
+                ArtCatalogWalkScanView(
+                    store: store,
+                    initialRoomName: walkInitialRoom,
+                    existingWalls: document.walls
+                ) {
                     showWalkScanner = false
                     reloadCatalog()
                 }
+            }
+            .fullScreenCover(isPresented: Binding(
+                get: { viewerSelectionID != nil },
+                set: { if !$0 { viewerSelectionID = nil } }
+            )) {
+                CatalogFullScreenViewer(
+                    items: filteredItems,
+                    images: images,
+                    unit: unit,
+                    initialID: viewerSelectionID ?? filteredItems.first?.id,
+                    onClose: { viewerSelectionID = nil },
+                    onSaveEdit: { updated, newImg in
+                        applyItemEdit(updated, newImage: newImg)
+                    },
+                    onDelete: { id in
+                        deleteItem(id)
+                    }
+                )
             }
             .sheet(item: $editingItem) { item in
                 CatalogArtworkEditorSheet(
@@ -86,14 +115,7 @@ struct ArtCatalogView: View {
                     initialImage: images[item.id],
                     unit: unit,
                     onSave: { updated, newImg in
-                        if let idx = document.items.firstIndex(where: { $0.id == updated.id }) {
-                            document.items[idx] = updated
-                        }
-                        if let newImg {
-                            store.saveImage(newImg, for: updated.id, overwrite: true)
-                            images[updated.id] = newImg
-                        }
-                        store.saveDocument(document)
+                        applyItemEdit(updated, newImage: newImg)
                         editingItem = nil
                     },
                     onDelete: { id in
@@ -110,6 +132,24 @@ struct ArtCatalogView: View {
                     initialTitle: selectedRoomFilter == "All" ? "Gallery Art Catalog" : "\(selectedRoomFilter) Art Catalog",
                     unit: unit
                 )
+            }
+            .alert("Delete Room \"\(roomPendingDelete ?? "")\"?", isPresented: Binding(
+                get: { roomPendingDelete != nil },
+                set: { if !$0 { roomPendingDelete = nil } }
+            )) {
+                Button("Delete Room", role: .destructive) {
+                    if let room = roomPendingDelete {
+                        store.deleteRoom(room)
+                        if selectedRoomFilter == room {
+                            selectedRoomFilter = "All"
+                        }
+                        reloadCatalog()
+                    }
+                    roomPendingDelete = nil
+                }
+                Button("Cancel", role: .cancel) { roomPendingDelete = nil }
+            } message: {
+                Text("This permanently deletes all cataloged artworks, photos, and mapped walls in this room.")
             }
             .photosPicker(isPresented: $showPhotoLibraryAdd, selection: $pickerItems, maxSelectionCount: 10, matching: .images)
             .onChange(of: pickerItems) { _, items in
@@ -181,6 +221,7 @@ struct ArtCatalogView: View {
     private var actionButtonsRow: some View {
         HStack(spacing: 10) {
             Button {
+                walkInitialRoom = (selectedRoomFilter == "All") ? "Main Room" : selectedRoomFilter
                 showWalkScanner = true
             } label: {
                 HStack(spacing: 6) {
@@ -259,7 +300,61 @@ struct ArtCatalogView: View {
                             .clipShape(Capsule())
                             .overlay(Capsule().stroke(isSel ? GalleryTheme.ink : GalleryTheme.hairline, lineWidth: 1))
                     }
+                    .contextMenu {
+                        if room != "All" {
+                            Button {
+                                walkInitialRoom = room
+                                showWalkScanner = true
+                            } label: {
+                                Label("Resume Scanning \(room)", systemImage: "play.circle")
+                            }
+                            Button(role: .destructive) {
+                                roomPendingDelete = room
+                            } label: {
+                                Label("Delete Room", systemImage: "trash")
+                            }
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    private func selectedRoomActionsBar(room: String) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                walkInitialRoom = room
+                showWalkScanner = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "play.circle.fill")
+                    Text("Resume Scanning \(room)")
+                }
+                .font(GalleryTheme.body(12, weight: .semibold))
+                .foregroundStyle(GalleryTheme.ink)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(GalleryTheme.surface)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(GalleryTheme.hairline, lineWidth: 1))
+            }
+
+            Spacer()
+
+            Button {
+                roomPendingDelete = room
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "trash")
+                    Text("Delete Room")
+                }
+                .font(GalleryTheme.body(12, weight: .semibold))
+                .foregroundStyle(.red)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(Color.red.opacity(0.08))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.red.opacity(0.25), lineWidth: 1))
             }
         }
     }
@@ -334,7 +429,7 @@ struct ArtCatalogView: View {
 
     private func catalogGridCard(_ item: CatalogArtworkItem, indexNumber: Int) -> some View {
         Button {
-            editingItem = item
+            viewerSelectionID = item.id
         } label: {
             VStack(alignment: .leading, spacing: 8) {
                 ZStack(alignment: .topLeading) {
@@ -343,13 +438,13 @@ struct ArtCatalogView: View {
                             .resizable()
                             .scaledToFit()
                             .frame(maxWidth: .infinity)
-                            .frame(height: 148)
+                            .frame(height: 152)
                             .background(GalleryTheme.surfaceMuted)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                     } else {
                         RoundedRectangle(cornerRadius: 8)
                             .fill(GalleryTheme.surfaceMuted)
-                            .frame(height: 148)
+                            .frame(height: 152)
                             .overlay {
                                 Image(systemName: "photo")
                                     .foregroundStyle(GalleryTheme.inkSecondary)
@@ -372,6 +467,13 @@ struct ArtCatalogView: View {
                         .foregroundStyle(GalleryTheme.ink)
                         .lineLimit(1)
 
+                    if !item.artist.isEmpty {
+                        Text(item.artworkDate.isEmpty ? item.artist : "\(item.artist) · \(item.artworkDate)")
+                            .font(GalleryTheme.body(11, weight: .medium))
+                            .foregroundStyle(GalleryTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+
                     Text(unit.formatDimensions(width: item.widthMeters, height: item.heightMeters))
                         .font(GalleryTheme.metric(12, weight: .bold))
                         .foregroundStyle(GalleryTheme.accent)
@@ -389,6 +491,11 @@ struct ArtCatalogView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button {
+                viewerSelectionID = item.id
+            } label: {
+                Label("Open Viewer", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
             Button {
                 editingItem = item
             } label: {
@@ -410,7 +517,7 @@ struct ArtCatalogView: View {
             Text("Build Your Gallery Catalog")
                 .font(GalleryTheme.title(20, weight: .semibold))
                 .foregroundStyle(GalleryTheme.ink)
-            Text("Walk through rooms to auto-capture, straighten, measure, and map every artwork across Wall A, Wall B, Wall C… or add from Photos & Camera anytime.")
+            Text("Tap any artwork as you walk through rooms to mark, crop, measure, and map it across Wall A, Wall B, Wall C… or add photos anytime.")
                 .font(GalleryTheme.body(13, weight: .regular))
                 .foregroundStyle(GalleryTheme.inkSecondary)
                 .multilineTextAlignment(.center)
@@ -437,27 +544,42 @@ struct ArtCatalogView: View {
         }
     }
 
+    private func applyItemEdit(_ updated: CatalogArtworkItem, newImage: UIImage?) {
+        if let idx = document.items.firstIndex(where: { $0.id == updated.id }) {
+            document.items[idx] = updated
+        }
+        if let newImage {
+            store.saveImage(newImage, for: updated.id, overwrite: true)
+            images[updated.id] = newImage
+        }
+        store.saveDocument(document)
+    }
+
     private func addManualImages(_ newImages: [UIImage], source: String) {
         let targetRoom = (selectedRoomFilter == "All") ? "Gallery" : selectedRoomFilter
         var created: [CatalogArtworkItem] = []
         var imageMap: [UUID: UIImage] = [:]
+        let now = Date()
 
         for (i, img) in newImages.enumerated() {
             let aspect = Float(img.size.width / max(1, img.size.height))
-            let wM: Float = 0.4572 // 18" default manual size (editable)
+            let wM: Float = 0.4572
             let hM = max(0.15, min(1.5, wM / max(0.3, min(3.0, aspect))))
             let id = UUID()
             let item = CatalogArtworkItem(
                 id: id,
                 title: "Added Artwork \(document.items.count + i + 1)",
-                artistOrNotes: "",
+                artist: "",
+                artworkDate: "",
+                notes: "",
                 roomName: targetRoom,
                 wallLabel: "Wall A",
                 widthMeters: wM,
                 heightMeters: hM,
                 mapPosition2D: nil,
                 captureQualityScore: 1.0,
-                createdAt: Date(),
+                createdAt: now,
+                scannedAt: now,
                 source: source
             )
             created.append(item)
@@ -473,7 +595,231 @@ struct ArtCatalogView: View {
     }
 }
 
-// MARK: - Edit / Swap Artwork Sheet
+// MARK: - Slick Full-Screen Swipeable Catalog Viewer
+
+private struct CatalogFullScreenViewer: View {
+    let items: [CatalogArtworkItem]
+    let images: [UUID: UIImage]
+    let unit: ArtMeasurementUnit
+    let onClose: () -> Void
+    let onSaveEdit: (CatalogArtworkItem, UIImage?) -> Void
+    let onDelete: (UUID) -> Void
+
+    @State private var currentID: UUID
+    @State private var editingItem: CatalogArtworkItem?
+    @State private var zoomScale: CGFloat = 1.0
+
+    init(
+        items: [CatalogArtworkItem],
+        images: [UUID: UIImage],
+        unit: ArtMeasurementUnit,
+        initialID: UUID?,
+        onClose: @escaping () -> Void,
+        onSaveEdit: @escaping (CatalogArtworkItem, UIImage?) -> Void,
+        onDelete: @escaping (UUID) -> Void
+    ) {
+        self.items = items
+        self.images = images
+        self.unit = unit
+        self.onClose = onClose
+        self.onSaveEdit = onSaveEdit
+        self.onDelete = onDelete
+        _currentID = State(initialValue: initialID ?? items.first?.id ?? UUID())
+    }
+
+    private var currentItem: CatalogArtworkItem? {
+        items.first(where: { $0.id == currentID }) ?? items.first
+    }
+
+    private var currentIndex: Int {
+        guard let item = currentItem,
+              let idx = items.firstIndex(where: { $0.id == item.id }) else { return 0 }
+        return idx
+    }
+
+    var body: some View {
+        ZStack {
+            GalleryTheme.canvas.ignoresSafeArea()
+
+            if items.isEmpty {
+                VStack(spacing: 12) {
+                    Text("No artworks left in catalog")
+                        .font(GalleryTheme.title(18, weight: .semibold))
+                    Button("Close", action: onClose)
+                        .foregroundStyle(GalleryTheme.accent)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    // Clean direct top bar
+                    HStack(spacing: 10) {
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .font(GalleryTheme.body(14, weight: .semibold))
+                                .foregroundStyle(GalleryTheme.ink)
+                                .frame(width: 36, height: 36)
+                                .background(GalleryTheme.surface)
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(GalleryTheme.hairline, lineWidth: 1))
+                        }
+
+                        Spacer()
+
+                        Text("\(currentIndex + 1) of \(items.count)")
+                            .font(GalleryTheme.metric(13, weight: .semibold))
+                            .foregroundStyle(GalleryTheme.ink)
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                            .background(GalleryTheme.surface)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(GalleryTheme.hairline, lineWidth: 1))
+
+                        Spacer()
+
+                        if let cur = currentItem {
+                            Button {
+                                editingItem = cur
+                            } label: {
+                                Text("Edit")
+                                    .font(GalleryTheme.body(13, weight: .semibold))
+                                    .foregroundStyle(GalleryTheme.ink)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 34)
+                                    .background(GalleryTheme.surface)
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(GalleryTheme.hairline, lineWidth: 1))
+                            }
+
+                            Button {
+                                let deletingID = cur.id
+                                let nextID = items.first(where: { $0.id != deletingID })?.id
+                                onDelete(deletingID)
+                                if let nextID {
+                                    currentID = nextID
+                                } else {
+                                    onClose()
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(GalleryTheme.body(13, weight: .semibold))
+                                    .foregroundStyle(.red)
+                                    .frame(width: 34, height: 34)
+                                    .background(Color.red.opacity(0.08))
+                                    .clipShape(Circle())
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+
+                    // Smooth full-screen swipe pager
+                    TabView(selection: $currentID) {
+                        ForEach(items) { item in
+                            GeometryReader { g in
+                                Group {
+                                    if let img = images[item.id] {
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .scaleEffect(item.id == currentID ? zoomScale : 1.0)
+                                            .frame(width: g.size.width, height: g.size.height)
+                                            .onTapGesture(count: 2) {
+                                                withAnimation(.spring(response: 0.28)) {
+                                                    zoomScale = (zoomScale > 1.2) ? 1.0 : 2.0
+                                                }
+                                            }
+                                    } else {
+                                        VStack {
+                                            Image(systemName: "photo")
+                                                .font(.system(size: 40))
+                                                .foregroundStyle(GalleryTheme.inkSecondary)
+                                        }
+                                        .frame(width: g.size.width, height: g.size.height)
+                                    }
+                                }
+                            }
+                            .tag(item.id)
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
+                    .onChange(of: currentID) { _, _ in
+                        zoomScale = 1.0
+                    }
+
+                    // Bottom Museum Placard
+                    if let cur = currentItem {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(cur.title)
+                                    .font(GalleryTheme.title(21, weight: .semibold))
+                                    .foregroundStyle(GalleryTheme.ink)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(unit.formatDimensions(width: cur.widthMeters, height: cur.heightMeters))
+                                    .font(GalleryTheme.metric(14, weight: .bold))
+                                    .foregroundStyle(GalleryTheme.accent)
+                            }
+
+                            if !cur.artist.isEmpty || !cur.artworkDate.isEmpty {
+                                let line = [cur.artist, cur.artworkDate].filter { !$0.isEmpty }.joined(separator: ", ")
+                                Text(line)
+                                    .font(GalleryTheme.body(14, weight: .medium))
+                                    .foregroundStyle(GalleryTheme.ink)
+                            }
+
+                            HStack {
+                                Text("\(cur.roomName) · \(cur.wallLabel)")
+                                    .font(GalleryTheme.body(12, weight: .medium))
+                                    .foregroundStyle(GalleryTheme.inkSecondary)
+                                Spacer()
+                                Text("Scanned \(cur.scannedAt.formatted(date: .abbreviated, time: .omitted))")
+                                    .font(GalleryTheme.metric(11, weight: .regular))
+                                    .foregroundStyle(GalleryTheme.inkSecondary)
+                            }
+
+                            if !cur.notes.isEmpty {
+                                Text(cur.notes)
+                                    .font(GalleryTheme.body(12, weight: .regular))
+                                    .foregroundStyle(GalleryTheme.inkSecondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(16)
+                        .background(GalleryTheme.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay(RoundedRectangle(cornerRadius: 18).stroke(GalleryTheme.hairline, lineWidth: 1))
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.light)
+        .sheet(item: $editingItem) { item in
+            CatalogArtworkEditorSheet(
+                initialItem: item,
+                initialImage: images[item.id],
+                unit: unit,
+                onSave: { updated, newImg in
+                    onSaveEdit(updated, newImg)
+                    editingItem = nil
+                },
+                onDelete: { id in
+                    editingItem = nil
+                    let nextID = items.first(where: { $0.id != id })?.id
+                    onDelete(id)
+                    if let nextID {
+                        currentID = nextID
+                    } else {
+                        onClose()
+                    }
+                }
+            )
+        }
+    }
+}
+
+// MARK: - Edit / Swap Artwork Sheet (Optional Artist, Artwork Date, Notes & Scan Date)
 
 private struct CatalogArtworkEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -535,11 +881,23 @@ private struct CatalogArtworkEditorSheet: View {
                     }
                 }
 
-                Section("Artwork Details") {
+                Section("Artwork Info") {
                     TextField("Title", text: $item.title)
-                    TextField("Artist / Notes", text: $item.artistOrNotes)
+                    TextField("Artist (optional)", text: $item.artist)
+                    TextField("Artwork Date (e.g. 2023, optional)", text: $item.artworkDate)
+                    TextField("Notes (optional)", text: $item.notes, axis: .vertical)
+                        .lineLimit(2...4)
+                }
+
+                Section("Location & Scan Date") {
                     TextField("Room Name", text: $item.roomName)
                     TextField("Wall ID (e.g. Wall A)", text: $item.wallLabel)
+                    HStack {
+                        Text("Scan Date")
+                        Spacer()
+                        Text(item.scannedAt.formatted(date: .abbreviated, time: .shortened))
+                            .foregroundStyle(GalleryTheme.inkSecondary)
+                    }
                 }
 
                 Section("Dimensions (Inches)") {
@@ -611,27 +969,34 @@ private struct CatalogArtworkEditorSheet: View {
     }
 }
 
-// MARK: - Walk & Scan Continuous Capture Camera
+// MARK: - Tap-to-Mark Walk & Scan Camera (With Pause/Resume & Inline Metadata)
 
 private struct ArtCatalogWalkScanView: View {
     let store: ArtCatalogStore
+    let initialRoomName: String
+    let existingWalls: [CatalogWallSegment]
     let onFinish: () -> Void
 
     @StateObject private var manager = ArtCatalogScanManager()
     @State private var showRoomAlert = false
     @State private var roomDraft = "Main Room"
+    @State private var editingSessionEntry: CapturedWalkEntry?
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 CatalogARViewRepresentable(manager: manager)
                     .ignoresSafeArea()
-                    .onAppear { manager.updateViewportSize(geo.size) }
+                    .onAppear {
+                        manager.roomName = initialRoomName
+                        manager.seedExistingWalls(existingWalls, forRoom: initialRoomName)
+                        manager.updateViewportSize(geo.size)
+                    }
                     .onChange(of: geo.size) { _, newSize in
                         manager.updateViewportSize(newSize)
                     }
 
-                // Subtle live detection brackets + Wall ID labels
+                // Live detected art brackets + Tap-to-Mark overlay
                 Canvas { context, size in
                     for box in manager.liveBoxes where box.corners.count == 4 {
                         let pts = box.corners.map { CGPoint(x: CGFloat($0.x) * size.width, y: CGFloat($0.y) * size.height) }
@@ -646,11 +1011,11 @@ private struct ArtCatalogWalkScanView: View {
 
                         let midTop = CGPoint(x: (pts[0].x + pts[1].x) * 0.5, y: max(56, min(pts[0].y, pts[1].y) - 14))
                         let txt = context.resolve(
-                            Text(box.isCaptured ? "✓ \(box.label)" : box.label)
+                            Text(box.isCaptured ? "✓ \(box.label)" : "\(box.label) · Tap")
                                 .font(GalleryTheme.metric(10, weight: .bold))
                                 .foregroundColor(.white)
                         )
-                        let sz = txt.measure(in: CGSize(width: 240, height: 22))
+                        let sz = txt.measure(in: CGSize(width: 260, height: 22))
                         let pill = Path(roundedRect: CGRect(x: midTop.x - (sz.width + 12) * 0.5, y: midTop.y - 10, width: sz.width + 12, height: 20), cornerRadius: 10)
                         context.fill(pill, with: .color(color.opacity(0.92)))
                         context.draw(txt, at: midTop)
@@ -658,6 +1023,20 @@ private struct ArtCatalogWalkScanView: View {
                 }
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
+
+                // Tap anywhere on an artwork to capture & crop it into the catalog
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onEnded { value in
+                                let dist = hypot(value.translation.width, value.translation.height)
+                                guard dist < 12 else { return }
+                                let nx = max(0, min(1, Float(value.location.x / max(1, geo.size.width))))
+                                let ny = max(0, min(1, Float(value.location.y / max(1, geo.size.height))))
+                                manager.markArtwork(at: SIMD2<Float>(nx, ny))
+                            }
+                    )
 
                 VStack(spacing: 10) {
                     // Top HUD
@@ -679,10 +1058,11 @@ private struct ArtCatalogWalkScanView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "tag")
                                 Text(manager.roomName)
+                                    .lineLimit(1)
                             }
                             .font(GalleryTheme.body(12, weight: .semibold))
                             .foregroundStyle(GalleryTheme.ink)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 10)
                             .frame(height: 36)
                             .background(GalleryTheme.hudFill)
                             .clipShape(Capsule())
@@ -691,10 +1071,31 @@ private struct ArtCatalogWalkScanView: View {
 
                         Spacer()
 
-                        Text("\(manager.wallSegments.count) Walls · \(manager.capturedEntries.count) Art")
+                        // Pause / Resume button (retains walls & captured artworks)
+                        Button {
+                            if manager.isPaused {
+                                manager.resumeScan()
+                            } else {
+                                manager.pauseScan()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: manager.isPaused ? "play.fill" : "pause.fill")
+                                Text(manager.isPaused ? "Resume" : "Pause")
+                            }
+                            .font(GalleryTheme.body(12, weight: .semibold))
+                            .foregroundStyle(manager.isPaused ? .white : GalleryTheme.ink)
+                            .padding(.horizontal, 11)
+                            .frame(height: 36)
+                            .background(manager.isPaused ? GalleryTheme.accent : GalleryTheme.hudFill)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(manager.isPaused ? GalleryTheme.accent : GalleryTheme.hudBorder, lineWidth: 0.9))
+                        }
+
+                        Text("\(manager.wallSegments.count)W · \(manager.capturedEntries.count)")
                             .font(GalleryTheme.metric(12, weight: .bold))
                             .foregroundStyle(GalleryTheme.ink)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 10)
                             .frame(height: 36)
                             .background(GalleryTheme.hudFill)
                             .clipShape(Capsule())
@@ -709,29 +1110,47 @@ private struct ArtCatalogWalkScanView: View {
                             .padding(.vertical, 7)
                             .background(GalleryTheme.ink.opacity(0.9))
                             .clipShape(Capsule())
+                    } else {
+                        Text(manager.isPaused
+                             ? "Paused · tap Resume anytime to keep walking & mapping walls"
+                             : "Tap any artwork on screen to crop & store · \(manager.isLiDARActive ? "LiDAR Active" : "ARKit Mode")")
+                            .font(GalleryTheme.body(11, weight: .medium))
+                            .foregroundStyle(GalleryTheme.ink)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(GalleryTheme.hudFill)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(GalleryTheme.hudBorder, lineWidth: 0.8))
                     }
 
                     Spacer()
 
-                    // Live captured gallery strip
+                    // Live captured strip (tap thumbnail to add Artist/Date/Notes right away)
                     if !manager.capturedEntries.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(manager.capturedEntries) { entry in
                                     ZStack(alignment: .topTrailing) {
-                                        VStack(spacing: 3) {
-                                            Image(uiImage: entry.image)
-                                                .resizable()
-                                                .scaledToFill()
-                                                .frame(width: 56, height: 56)
-                                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                            Text(entry.item.wallLabel)
-                                                .font(GalleryTheme.metric(9, weight: .bold))
-                                                .foregroundStyle(GalleryTheme.ink)
+                                        Button {
+                                            editingSessionEntry = entry
+                                        } label: {
+                                            VStack(spacing: 3) {
+                                                Image(uiImage: entry.image)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                                    .frame(width: 58, height: 58)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                                Text(entry.item.title)
+                                                    .font(GalleryTheme.metric(9, weight: .bold))
+                                                    .foregroundStyle(GalleryTheme.ink)
+                                                    .lineLimit(1)
+                                                    .frame(width: 58)
+                                            }
+                                            .padding(5)
+                                            .background(GalleryTheme.hudFill)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
                                         }
-                                        .padding(5)
-                                        .background(GalleryTheme.hudFill)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        .buttonStyle(.plain)
 
                                         Button {
                                             manager.removeSessionCapture(entry.id)
@@ -755,7 +1174,7 @@ private struct ArtCatalogWalkScanView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "camera.aperture")
-                                Text("Capture Now")
+                                Text("Mark Best")
                             }
                             .font(GalleryTheme.body(13, weight: .semibold))
                             .foregroundStyle(GalleryTheme.ink)
@@ -787,6 +1206,21 @@ private struct ArtCatalogWalkScanView: View {
         .preferredColorScheme(.light)
         .onAppear { manager.start() }
         .onDisappear { manager.stop() }
+        .sheet(item: $editingSessionEntry) { entry in
+            CatalogArtworkEditorSheet(
+                initialItem: entry.item,
+                initialImage: entry.image,
+                unit: manager.unit,
+                onSave: { updated, _ in
+                    manager.updateSessionEntry(updated)
+                    editingSessionEntry = nil
+                },
+                onDelete: { id in
+                    manager.removeSessionCapture(id)
+                    editingSessionEntry = nil
+                }
+            )
+        }
         .alert("Room / Space Name", isPresented: $showRoomAlert) {
             TextField("e.g. Living Room, North Hall", text: $roomDraft)
             Button("OK") {

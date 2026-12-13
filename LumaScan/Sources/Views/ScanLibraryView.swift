@@ -10,6 +10,7 @@ struct ScanLibraryView: View {
     let onOpenLiveMeasure: @MainActor () -> Void
     let onOpenWallArt: @MainActor () -> Void
     let onOpenGalleryRooms: @MainActor () -> Void
+    let onOpenArtCatalog: @MainActor () -> Void
 
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
@@ -39,6 +40,7 @@ struct ScanLibraryView: View {
                     }
 
                     wallArtHeroCard
+                    artCatalogHeroCard
                     galleryCuratorHeroCard
                     blueprintHeroCard
                     moreToolsRow
@@ -318,7 +320,57 @@ struct ScanLibraryView: View {
         .foregroundStyle(GalleryTheme.inkSecondary)
     }
 
-    // MARK: - Primary Hero 2: Gallery Room Curator (Clean Flat-Plane 3D Rooms)
+    // MARK: - Primary Hero 2: Art Catalog & Walk Scan
+
+    private var artCatalogHeroCard: some View {
+        Button {
+            onOpenArtCatalog()
+        } label: {
+            HStack(spacing: 14) {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(GalleryTheme.accentSoft)
+                    .frame(width: 52, height: 52)
+                    .overlay {
+                        Image(systemName: "photo.stack")
+                            .font(GalleryTheme.body(21, weight: .medium))
+                            .foregroundStyle(GalleryTheme.accent)
+                    }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Art Catalog & Walk Scan")
+                        .font(GalleryTheme.title(20, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink)
+                    Text("Walk rooms to auto-crop, measure & map works (Wall A/B/C), or export PDF.")
+                        .font(GalleryTheme.body(13, weight: .regular))
+                        .foregroundStyle(GalleryTheme.inkSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer(minLength: 4)
+
+                Text("Catalog")
+                    .font(GalleryTheme.body(13, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.accent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(GalleryTheme.accentSoft)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(GalleryTheme.accent.opacity(0.35), lineWidth: 1))
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GalleryTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(GalleryTheme.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Primary Hero 3: Gallery Room Curator (Clean Flat-Plane 3D Rooms)
 
     private var galleryCuratorHeroCard: some View {
         Button {

@@ -15,6 +15,7 @@ struct RootView: View {
     @State private var showLiveMeasure = false
     @State private var showWallArt = false
     @State private var showGalleryRooms = false
+    @State private var showArtCatalog = false
     @State private var showSplash = true
 
     var body: some View {
@@ -38,6 +39,9 @@ struct RootView: View {
                     },
                     onOpenGalleryRooms: {
                         showGalleryRooms = true
+                    },
+                    onOpenArtCatalog: {
+                        showArtCatalog = true
                     }
                 )
                 .navigationDestination(item: $selectedScan) { meta in
@@ -72,6 +76,11 @@ struct RootView: View {
             .fullScreenCover(isPresented: $showGalleryRooms) {
                 GallerySpacesHubView {
                     showGalleryRooms = false
+                }
+            }
+            .fullScreenCover(isPresented: $showArtCatalog) {
+                ArtCatalogView {
+                    showArtCatalog = false
                 }
             }
 

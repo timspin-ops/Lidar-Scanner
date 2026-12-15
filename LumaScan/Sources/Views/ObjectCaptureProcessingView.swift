@@ -118,8 +118,7 @@ struct ObjectCaptureProcessingView: View {
             let session = try PhotogrammetrySession(input: output.imagesDirectory, configuration: config)
             activeSession = session
 
-            let detailLevel: PhotogrammetrySession.Request.Detail = (output.sizePreset == .largeObject) ? .reduced : .medium
-            let request = PhotogrammetrySession.Request.modelFile(url: outUSDZ, detail: detailLevel)
+            let request = PhotogrammetrySession.Request.modelFile(url: outUSDZ, detail: .reduced)
             try session.process(requests: [request])
 
             var finalURL: URL?

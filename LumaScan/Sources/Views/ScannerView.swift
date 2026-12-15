@@ -18,6 +18,12 @@ struct ScannerView: View {
     @State private var selectedPalette: NightPalette = .phosphor
     @State private var isFinishing = false
     @State private var sharedRenderer: PointCloudRenderer?
+    @State private var isDrawingFocus = false
+    @State private var drawStart: CGPoint?
+    @State private var drawCurrent: CGPoint?
+    @State private var lockedBoxRect: CGRect?
+    @State private var showObjectNameAlert = false
+    @State private var objectNameDraft = ""
 
     init(
         initialMode: ScanMode,
@@ -52,6 +58,54 @@ struct ScannerView: View {
                     .allowsHitTesting(false)
             }
 
+            if activeMode == .object && !manager.isRecording {
+                GeometryReader { geo in
+                    ZStack {
+                        if let box = activeScreenDrawRect {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Color(red: 0.722, green: 0.365, blue: 0.231).opacity(0.14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(Color(red: 0.96, green: 0.72, blue: 0.18), style: StrokeStyle(lineWidth: 2.2, dash: [6, 4]))
+                                )
+                                .frame(width: box.width, height: box.height)
+                                .position(x: box.midX, y: box.midY)
+                                .allowsHitTesting(false)
+                        }
+
+                        if isDrawingFocus {
+                            Color.black.opacity(0.001)
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 8)
+                                        .onChanged { value in
+                                            drawStart = value.startLocation
+                                            drawCurrent = value.location
+                                        }
+                                        .onEnded { value in
+                                            let r = normalizedRect(from: value.startLocation, to: value.location, in: geo.size)
+                                            if r.width > 0.04 && r.height > 0.04 {
+                                                let ok = manager.setDrawnObjectFocus(rectNorm: r, viewportSize: geo.size)
+                                                if ok {
+                                                    lockedBoxRect = CGRect(
+                                                        x: min(value.startLocation.x, value.location.x),
+                                                        y: min(value.startLocation.y, value.location.y),
+                                                        width: abs(value.location.x - value.startLocation.x),
+                                                        height: abs(value.location.y - value.startLocation.y)
+                                                    )
+                                                    isDrawingFocus = false
+                                                }
+                                            }
+                                            drawStart = nil
+                                            drawCurrent = nil
+                                        }
+                                )
+                        }
+                    }
+                }
+                .ignoresSafeArea()
+            }
+
             if !isStandaloneNightVision && manager.isRecording &&
                 (manager.overlayMode == .qualityMap || manager.overlayMode == .unscannedMask) {
                 UnscannedDirectionChevrons(direction: manager.coaching.unscannedDirection)
@@ -81,6 +135,13 @@ struct ScannerView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             manager.pauseSession()
             nightVision.stop()
+        }
+        .alert("What are you scanning?", isPresented: $showObjectNameAlert) {
+            TextField("e.g. Coffee Mug, Vase", text: $objectNameDraft)
+            Button("OK") {
+                manager.setCustomObjectName(objectNameDraft)
+            }
+            Button("Cancel", role: .cancel) {}
         }
     }
 
@@ -163,26 +224,36 @@ struct ScannerView: View {
                 .clipShape(Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.5))
             } else {
-                // High-visibility actionable guidance card
-                HStack(spacing: 8) {
-                    Image(systemName: manager.coaching.guidanceIcon)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(coachDotColor)
+                if let focusMsg = manager.focusStatusMessage, activeMode == .object {
+                    Text(focusMsg)
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.green)
+                        .clipShape(Capsule())
+                } else {
+                    // High-visibility actionable guidance card
+                    HStack(spacing: 8) {
+                        Image(systemName: manager.coaching.guidanceIcon)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(coachDotColor)
 
-                    Text(manager.coaching.guidanceHint)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                        Text(isDrawingFocus ? "Draw a box around ONLY your object (excludes table)" : manager.coaching.guidanceHint)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.78))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(coachDotColor.opacity(0.65), lineWidth: 1)
+                    )
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 8)
-                .background(Color.black.opacity(0.78))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .stroke(coachDotColor.opacity(0.65), lineWidth: 1)
-                )
             }
         }
     }
@@ -288,6 +359,49 @@ struct ScannerView: View {
                 .background(Color.black.opacity(0.74))
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.12), lineWidth: 0.5))
+            }
+
+            if !manager.isRecording && activeMode == .object {
+                HStack(spacing: 8) {
+                    Button {
+                        if manager.hasDrawnFocusBox {
+                            manager.clearDrawnObjectFocus()
+                            lockedBoxRect = nil
+                            isDrawingFocus = true
+                        } else {
+                            isDrawingFocus.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: manager.hasDrawnFocusBox ? "arrow.counterclockwise" : "rectangle.dashed")
+                            Text(manager.hasDrawnFocusBox ? "Redraw Focus Box" : (isDrawingFocus ? "Tap to Cancel Draw" : "Draw Around Object"))
+                        }
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(isDrawingFocus || manager.hasDrawnFocusBox ? .black : .white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(manager.hasDrawnFocusBox ? Color.green : (isDrawingFocus ? Color(red: 0.96, green: 0.72, blue: 0.18) : Color.black.opacity(0.78)))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                    }
+
+                    Button {
+                        showObjectNameAlert = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "tag")
+                            Text(objectNameDraft.isEmpty ? "Name Object" : objectNameDraft)
+                                .lineLimit(1)
+                        }
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.black.opacity(0.78))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                    }
+                }
             }
 
             if !manager.isRecording {
@@ -403,6 +517,21 @@ struct ScannerView: View {
             }
             manager.startSession(mode: activeMode, isDarkScan: darkFlag, preferences: preferences)
         }
+    }
+
+    private var activeScreenDrawRect: CGRect? {
+        if let s = drawStart, let c = drawCurrent {
+            return CGRect(x: min(s.x, c.x), y: min(s.y, c.y), width: abs(c.x - s.x), height: abs(c.y - s.y))
+        }
+        return lockedBoxRect
+    }
+
+    private func normalizedRect(from a: CGPoint, to b: CGPoint, in size: CGSize) -> CGRect {
+        let minX = max(0, min(1, min(a.x, b.x) / max(1, size.width)))
+        let maxX = max(0, min(1, max(a.x, b.x) / max(1, size.width)))
+        let minY = max(0, min(1, min(a.y, b.y) / max(1, size.height)))
+        let maxY = max(0, min(1, max(a.y, b.y) / max(1, size.height)))
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     private var canFinish: Bool {

@@ -115,28 +115,14 @@ struct ProcessingView: View {
             let mode = payload.mode
             let isDark = payload.isDarkScan
 
-            // 1. Snap architectural room planes + flatten walls/floors + complexity-adaptive QEM simplification
+            // 1. Isolate drawn object region (if specified) or snap room planes + QEM simplify
             currentStep = 1
             let targetMaxTris = preferences.detailPreset.targetMaxTriangles
             let maxError = preferences.detailPreset.maxGeometricError
-            let adaptedMesh: ScanMesh = await Task.detached(priority: .userInitiated) {
-                var prepared = rawMesh
-                if mode == .space && !prepared.isEmpty {
-                    AdaptiveMeshSimplifier.snapArchitecturalPlanes(&prepared, planes: planes, strength: 0.85)
-                    AdaptiveMeshSimplifier.flattenPlanarRegions(&prepared, strength: 0.72)
-                    prepared.recomputeVertexNormals()
-                }
-                return AdaptiveMeshSimplifier.simplify(
-                    prepared,
-                    targetMaxTriangles: targetMaxTris,
-                    maxGeometricError: maxError,
-                    preserveBoundary: false
-                )
-            }.value
-            guard !Task.isCancelled else { return }
+            let anchorPos = payload.targetAnchorPosition
+            let focusMin = payload.drawnFocusMin
+            let focusMax = payload.drawnFocusMax
 
-            // 2. Decode keyframes & compact keyframe depth maps for occlusion testing
-            currentStep = 2
             let decoded: (images: [UUID: CGImage], depths: [UUID: KeyframeDepthMap]) = await Task.detached(priority: .userInitiated) {
                 var imgMap: [UUID: CGImage] = [:]
                 for (id, data) in kfImagesData {
@@ -152,6 +138,48 @@ struct ProcessingView: View {
                 }
                 return (imgMap, depthMap)
             }.value
+
+            let adaptedMesh: ScanMesh = await Task.detached(priority: .userInitiated) {
+                var prepared = rawMesh
+                if mode == .object, !prepared.isEmpty, let bMin = focusMin, let bMax = focusMax {
+                    let isoOpts = IsolationOptions(
+                        removeFloor: true,
+                        removeWalls: true,
+                        removeCeiling: true,
+                        removeTable: true,
+                        useVisionSubjectDetection: true,
+                        keepLargestComponentOnly: true,
+                        floorOffsetMeters: 0.012,
+                        cropBoundsMin: bMin,
+                        cropBoundsMax: bMax
+                    )
+                    let iso = ObjectIsolator.isolate(
+                        mesh: prepared,
+                        options: isoOpts,
+                        targetAnchor: anchorPos,
+                        keyframes: keyframes,
+                        keyframeImages: decoded.images
+                    )
+                    if iso.mesh.triangles.count >= 30 {
+                        prepared = iso.mesh
+                    }
+                }
+                if mode == .space && !prepared.isEmpty {
+                    AdaptiveMeshSimplifier.snapArchitecturalPlanes(&prepared, planes: planes, strength: 0.85)
+                    AdaptiveMeshSimplifier.flattenPlanarRegions(&prepared, strength: 0.72)
+                    prepared.recomputeVertexNormals()
+                }
+                return AdaptiveMeshSimplifier.simplify(
+                    prepared,
+                    targetMaxTriangles: targetMaxTris,
+                    maxGeometricError: maxError,
+                    preserveBoundary: false
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+
+            // 2. Bake UV texture atlas
+            currentStep = 2
 
             // 3. Unwrap planar UV charts & bake occlusion-aware UV photo skin
             let atlasSize = preferences.texturePreset.atlasSize
@@ -183,9 +211,14 @@ struct ProcessingView: View {
             case .night: prefix = "Night Scan"
             }
 
+            let customTitle = payload.customScanName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let finalName = customTitle.isEmpty
+                ? "\(prefix) \(now.formatted(date: .omitted, time: .shortened))"
+                : customTitle
+
             let metadata = ScanMetadata(
                 id: payload.scanID,
-                name: "\(prefix) \(now.formatted(date: .omitted, time: .shortened))",
+                name: finalName,
                 createdAt: now,
                 updatedAt: now,
                 mode: mode,
@@ -196,7 +229,7 @@ struct ProcessingView: View {
                 boundingBoxMin: bounds.min,
                 boundingBoxMax: bounds.max,
                 targetAnchorPosition: payload.targetAnchorPosition,
-                isIsolated: false,
+                isIsolated: (payload.drawnFocusMin != nil),
                 hasHealedCuts: false,
                 healPassCount: 0,
                 hasWorldMap: payload.worldMap != nil,

@@ -118,7 +118,8 @@ struct ObjectCaptureProcessingView: View {
             let session = try PhotogrammetrySession(input: output.imagesDirectory, configuration: config)
             activeSession = session
 
-            let request = PhotogrammetrySession.Request.modelFile(url: outUSDZ, detail: .reduced)
+            let detailLevel: PhotogrammetrySession.Request.Detail = (output.sizePreset == .largeObject) ? .reduced : .medium
+            let request = PhotogrammetrySession.Request.modelFile(url: outUSDZ, detail: detailLevel)
             try session.process(requests: [request])
 
             var finalURL: URL?
@@ -164,9 +165,13 @@ struct ObjectCaptureProcessingView: View {
             }.value
 
             let now = Date()
+            let cleanName = output.objectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let scanName = cleanName.isEmpty
+                ? "Object \(now.formatted(date: .omitted, time: .shortened))"
+                : cleanName
             let savedMeta = try store.savePhotogrammetryScan(
                 scanID: output.scanID,
-                name: "Object \(now.formatted(date: .omitted, time: .shortened))",
+                name: scanName,
                 usdzSourceURL: targetUSDZ,
                 mesh: imported.mesh,
                 thumbnailData: imported.thumbnailData,

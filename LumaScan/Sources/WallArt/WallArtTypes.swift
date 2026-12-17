@@ -92,6 +92,13 @@ enum ArtLabelPlacement: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum ArtDimensionBasis: String, CaseIterable, Identifiable, Sendable {
+    case insideFrame = "Inside Frame"
+    case outerEdge = "Outer / Canvas"
+
+    var id: String { rawValue }
+}
+
 enum ArtCountFilter: Int, CaseIterable, Identifiable, Sendable {
     case auto = 0
     case one = 1
@@ -298,6 +305,7 @@ struct DetectedArtwork: Identifiable, Equatable, Sendable {
     var scaleMultiplier: Float = 1.0
     var replacementImageAspectRatio: Float? = nil
     var photoActualWidthMeters: Float? = nil
+    var isNonRectangular: Bool = false
 
     var displayWidthMeters: Float {
         if sizePreset == .photoActual {
